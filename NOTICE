@@ -1,0 +1,101 @@
+inkpot
+Copyright 2026 Nina Chaubal
+
+This product includes software and references derived from or interfacing with
+the following third-party works:
+
+1. thinkingmachines/Inkling-2-Mini and thinkingmachines/Inkling-2-Mini-Base
+   (Apache License 2.0)
+   - Vendored `chat_template.jinja` test fixture in
+     `crates/inkpot/fixtures/serve/chat_template.jinja`.
+   - Base model architecture reference (`docs/MODEL.md`).
+   - Offline basis banks (`artifacts/inkpot-basis-v1.safetensors` and
+     `artifacts/inkpot-basis-base-v1.safetensors`) harvested from the Instruct
+     and Base checkpoints respectively.
+
+2. jundot/omlx (Apache License 2.0)
+   - Draft-model (`mtp.safetensors` / DSpark) CPU reference forward pass ported
+     with attribution in `crates/inkpot/src/reference/draft.rs`.
+
+3. klpeng/uce-gemma (Concept heads & dictionary: Apache License 2.0; bundled
+   `gemma_embedder`: google/embeddinggemma under the Gemma Terms of Use)
+   - Universal Concept Encoder concept taxonomy and weights loaded optionally
+     at character synthesis time by `crates/inkpot/src/synth/uce.rs`.
+   - `inkpot` does not redistribute `uce-gemma` or EmbeddingGemma weights;
+     both `artifacts/inkpot-basis-v1.safetensors` and
+     `artifacts/inkpot-basis-base-v1.safetensors` ship 19 precomputed 768-d
+     prototype embeddings (`uce.archetype_embs` and `uce.axis_embs`).
+
+4. incoai/Inkling-2-Mini-DFlash2, Splash, and SGLang (Apache License 2.0)
+   - `Splash` (`https://github.com/incoai/splash`, incoai, Apache License 2.0,
+     commit `63603d4`) and `incoai/Inkling-2-Mini-DFlash2` (Apache License 2.0):
+     DFlash2 speculative draft model CPU and GPU reference ports in
+     `crates/inkpot/src/reference/dflash2.rs` and
+     `crates/inkpot/src/gpu/dflash2.rs`, cross-referenced against SGLang
+     (`https://github.com/sgl-project/sglang`, Apache License 2.0,
+     `python/sglang/srt/models/dflash.py`, commit `a299048`).
+
+5. drinkme (Apache License 2.0, Copyright Nina Chaubal)
+   - Lossless BF16 exponent-radix codec ported in
+     `crates/inkpot/src/pack/codec.rs` and `crates/inkpot/src/shaders/pack.metal`.
+
+6. ml-explore/mlx (MIT License)
+   - Referenced as an API usage example for Apple `MetalPerformancePrimitives`
+     (`tensor_inline` / `matmul2d`) in `crates/inkpot/src/shaders/tensor.metal`;
+     no MLX kernel code is reproduced.
+
+7. ml-explore/mlx-lm (`https://github.com/ml-explore/mlx-lm`, MIT License)
+   - CPU reference forward pass and ops in
+     `crates/inkpot/src/reference/forward.rs` and
+     `crates/inkpot/src/reference/ops.rs` ported from
+     `mlx_lm/models/inkling2/model.py` and `mlx_lm/models/inkling2/layers.py`.
+
+   Copyright © 2026 Apple Inc.
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+8. ggml-org/llama.cpp (`https://github.com/ggml-org/llama.cpp`, MIT License)
+   - Inkling 2 chat parser test cases in `crates/inkpot/src/serve/chat.rs`
+     adapted from `tests/test-chat.cpp`.
+
+   Copyright (c) 2023-2026 The ggml authors
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+9. Benchmark prompt fixtures (`crates/inkpot/fixtures/serve/eval-bodies.json`)
+   - Contains one representative request body each from the Berkeley Function
+     Calling Leaderboard / BFCL (Apache License 2.0), GSM8K (MIT License),
+     HumanEval (MIT License), and OpenAI MRCR (MIT License), used solely for
+     request-admission and chat-template regression tests.

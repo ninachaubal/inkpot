@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/inkpot"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+
+[profile.release]
+debug = 1          # symbols for profiling; no effect on speed
+codegen-units = 1
+lto = "thin"

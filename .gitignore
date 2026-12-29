@@ -1,0 +1,6 @@
+target/
+*.npy
+.DS_Store
+bin/
+__pycache__/
+*.pyc

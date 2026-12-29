@@ -1,0 +1,511 @@
+//! Rung 2 (`inkpot synth`): pure-Rust `uce-gemma` voice & concept compiler,
+//! orthogonal basis bank, neutral `Inkling-2-Mini-Base` turn stem, and `<0.5s`
+//! 0-step cartridge + 3+1 X/Y pad synthesizer.
+
+pub mod basis;
+pub mod card_v2;
+pub mod compile;
+pub mod spec;
+pub mod uce;
+
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use basis::BasisBank;
+use compile::{build_basis_bank, default_text_config, synthesize_cartridge};
+use spec::SynthSpec;
+use uce::UceGemma;
+
+const DEFAULT_BASIS_CANDIDATES: [&str; 2] = [
+    "artifacts/inkpot-basis-v1.safetensors",
+    "data/inkpot-basis-v1.safetensors",
+];
+
+const DEFAULT_BASE_BASIS_CANDIDATES: [&str; 2] = [
+    "artifacts/inkpot-basis-base-v1.safetensors",
+    "data/inkpot-basis-base-v1.safetensors",
+];
+
+const SYNTH_USAGE: &str = "\
+usage:
+  inkpot synth (--spec <spec.json> | --import-card-v2 <card.json|card.png>) --out <char_dir>
+               [--trunk instruct|base] [--basis <inkpot-basis-v1.safetensors>]
+               [--uce-dir <uce-gemma-dir>]
+               [--harvest <model.safetensors> [--config <config.json>] [--threads 12]]
+               [--json <report.json>]
+  inkpot synth --build-basis --model <model.safetensors> [--trunk instruct|base]
+               [--base-model <base.safetensors>] [--uce-dir <uce-gemma-dir>]
+               [--out <basis.safetensors>] [--threads 12] [--streams-cache <dir>]
+";
+
+fn search_basis_candidates_with(
+    env_val: Option<String>,
+    candidates: &[&str],
+    home_dir: Option<PathBuf>,
+    home_filename: &str,
+    cwd: Option<&Path>,
+    search_exe_and_manifest: bool,
+) -> Option<PathBuf> {
+    if let Some(env_p) = env_val {
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for cand in candidates {
+        let p = match cwd {
+            Some(root) => root.join(cand),
+            None => PathBuf::from(cand),
+        };
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(home) = home_dir {
+        let p = home.join(".inkpot").join(home_filename);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if search_exe_and_manifest {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cur = exe.parent();
+            for _ in 0..5 {
+                let Some(dir) = cur else { break };
+                for cand in candidates {
+                    let p = dir.join(cand);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+                cur = dir.parent();
+            }
+        }
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for cand in candidates {
+            let p = manifest_root.join(cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Locate the default Instruct basis bank (`inkpot-basis-v1.safetensors`).
+pub fn find_basis() -> Option<PathBuf> {
+    search_basis_candidates_with(
+        std::env::var("INKPOT_BASIS").ok(),
+        &DEFAULT_BASIS_CANDIDATES,
+        std::env::var("HOME").ok().map(PathBuf::from),
+        "inkpot-basis-v1.safetensors",
+        None,
+        true,
+    )
+}
+
+/// Locate the basis bank matching `trunk` (`"base"` or `"instruct"` / `"mini"`).
+/// For `"base"`, searches `INKPOT_BASIS_BASE` and `inkpot-basis-base-v1.safetensors` paths first,
+/// falling back to `find_basis()` with a note if the Base-native basis bank is not installed yet.
+pub fn find_basis_for_trunk(trunk: &str) -> Option<PathBuf> {
+    find_basis_for_trunk_with(
+        trunk,
+        std::env::var("INKPOT_BASIS_BASE").ok(),
+        std::env::var("INKPOT_BASIS").ok(),
+        std::env::var("HOME").ok().map(PathBuf::from),
+        None,
+        true,
+    )
+}
+
+fn find_basis_for_trunk_with(
+    trunk: &str,
+    env_base: Option<String>,
+    env_instruct: Option<String>,
+    home_dir: Option<PathBuf>,
+    cwd: Option<&Path>,
+    search_exe_and_manifest: bool,
+) -> Option<PathBuf> {
+    if trunk.trim().eq_ignore_ascii_case("base") {
+        if let Some(p) = search_basis_candidates_with(
+            env_base,
+            &DEFAULT_BASE_BASIS_CANDIDATES,
+            home_dir.clone(),
+            "inkpot-basis-base-v1.safetensors",
+            cwd,
+            search_exe_and_manifest,
+        ) {
+            return Some(p);
+        }
+        if let Some(fallback) = search_basis_candidates_with(
+            env_instruct,
+            &DEFAULT_BASIS_CANDIDATES,
+            home_dir,
+            "inkpot-basis-v1.safetensors",
+            cwd,
+            search_exe_and_manifest,
+        ) {
+            eprintln!(
+                "inkpot synth: note: Base-native basis bank (inkpot-basis-base-v1.safetensors) not found; \
+                 falling back to {}",
+                fallback.display()
+            );
+            return Some(fallback);
+        }
+        None
+    } else {
+        search_basis_candidates_with(
+            env_instruct,
+            &DEFAULT_BASIS_CANDIDATES,
+            home_dir,
+            "inkpot-basis-v1.safetensors",
+            cwd,
+            search_exe_and_manifest,
+        )
+    }
+}
+
+fn resolve_default_uce_dir() -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("INKPOT_UCE_DIR") {
+        let p = PathBuf::from(env_p);
+        if p.join("encoder.safetensors").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".inkpot").join("uce-gemma");
+        if p.join("encoder.safetensors").is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// In-process cartridge + 3+1 pad synthesis entry point used by `inkpot studio` (`^S`).
+/// Returns `Ok(Some(summary_msg))` when a basis bank is available and synthesized cleanly,
+/// or `Ok(None)` if no basis bank is installed on disk yet.
+pub fn synthesize_in_process(spec_path: &Path, out_dir: &Path) -> Result<Option<String>, String> {
+    let spec = SynthSpec::load(spec_path)?;
+    let Some(bpath) = find_basis_for_trunk(&spec.target_trunk) else {
+        return Ok(None);
+    };
+    let cfg = default_text_config();
+    let basis = BasisBank::load(&bpath, &cfg)?;
+    let uce_loaded = match resolve_default_uce_dir() {
+        Some(d) => Some(UceGemma::load(&d)?),
+        None => None,
+    };
+    let rep = synthesize_cartridge(&spec, &basis, uce_loaded.as_ref(), None, None, 8, out_dir)?;
+    Ok(Some(format!(
+        "Synthesized {} ({:.0} ms; {:.1} MB adapter + {:.1} MB knobs{})",
+        spec.id,
+        rep.elapsed_ms,
+        rep.adapter_bytes as f64 / (1024.0 * 1024.0),
+        rep.knobs_bytes as f64 / (1024.0 * 1024.0),
+        if rep.used_uce { " + UCE" } else { "" },
+    )))
+}
+
+pub fn cli(args: &[String]) -> Result<bool, String> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{SYNTH_USAGE}");
+        return Ok(true);
+    }
+
+    let mut build_basis = false;
+    let mut spec_path: Option<PathBuf> = None;
+    let mut import_card: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut basis_path: Option<PathBuf> = None;
+    let mut uce_dir: Option<PathBuf> = None;
+    let mut harvest_model: Option<PathBuf> = None;
+    let mut base_model: Option<PathBuf> = None;
+    let mut model_path: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut streams_cache: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut trunk: Option<String> = None;
+    let mut threads: usize = 12;
+
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let next_val = |flag: &str, it: &mut std::slice::Iter<'_, String>| -> Result<String, String> {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("synth: {flag} needs a value"))
+        };
+        match a.as_str() {
+            "--build-basis" => build_basis = true,
+            "--spec" => spec_path = Some(PathBuf::from(next_val("--spec", &mut it)?)),
+            "--import-card-v2" => {
+                import_card = Some(PathBuf::from(next_val("--import-card-v2", &mut it)?))
+            }
+            "--out" => out_path = Some(PathBuf::from(next_val("--out", &mut it)?)),
+            "--basis" => basis_path = Some(PathBuf::from(next_val("--basis", &mut it)?)),
+            "--uce-dir" => uce_dir = Some(PathBuf::from(next_val("--uce-dir", &mut it)?)),
+            "--harvest" => harvest_model = Some(PathBuf::from(next_val("--harvest", &mut it)?)),
+            "--model" => model_path = Some(PathBuf::from(next_val("--model", &mut it)?)),
+            "--base-model" => base_model = Some(PathBuf::from(next_val("--base-model", &mut it)?)),
+            "--config" => config_path = Some(PathBuf::from(next_val("--config", &mut it)?)),
+            "--streams-cache" => {
+                streams_cache = Some(PathBuf::from(next_val("--streams-cache", &mut it)?))
+            }
+            "--json" => json_out = Some(PathBuf::from(next_val("--json", &mut it)?)),
+            "--trunk" => {
+                let raw = next_val("--trunk", &mut it)?;
+                let norm = match raw.trim().to_ascii_lowercase().as_str() {
+                    "instruct" | "mini" => "instruct".into(),
+                    "base" => "base".into(),
+                    _ => return Err(format!("synth: --trunk takes instruct or base, not {raw:?}")),
+                };
+                trunk = Some(norm);
+            }
+            "--threads" => {
+                let s = next_val("--threads", &mut it)?;
+                threads = s
+                    .parse()
+                    .map_err(|_| format!("synth: bad --threads {s:?}"))?;
+                if threads == 0 {
+                    return Err("synth: --threads must be >= 1".into());
+                }
+            }
+            other => return Err(format!("synth: unknown flag {other:?}\n{SYNTH_USAGE}")),
+        }
+    }
+
+    if build_basis {
+        let build_trunk = trunk.unwrap_or_else(|| "instruct".into());
+        if build_trunk == "base" {
+            eprintln!("{}", crate::serve::BASE_TRUNK_EXPERIMENTAL_NOTICE);
+        }
+        let mpath = model_path
+            .or(harvest_model)
+            .ok_or("synth --build-basis needs --model <model.safetensors>")?;
+        let out = out_path.unwrap_or_else(|| {
+            if build_trunk == "base" {
+                PathBuf::from("artifacts/inkpot-basis-base-v1.safetensors")
+            } else {
+                PathBuf::from("artifacts/inkpot-basis-v1.safetensors")
+            }
+        });
+        let bytes = build_basis_bank(
+            &mpath,
+            base_model.as_deref(),
+            uce_dir.as_deref(),
+            &out,
+            threads,
+            streams_cache.as_deref(),
+            &build_trunk,
+        )?;
+        println!(
+            "inkpot synth: built {build_trunk} basis bank {} ({:.2} MB)",
+            out.display(),
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+        return Ok(true);
+    }
+
+    let out_dir = out_path.ok_or("synth needs --out <char_dir>")?;
+    let mut spec = match (spec_path.as_deref(), import_card.as_deref()) {
+        (Some(sp), None) => SynthSpec::load(sp)?,
+        (None, Some(cp)) => SynthSpec::import_card_v2(cp)?,
+        (Some(_), Some(_)) => {
+            return Err("synth: pass either --spec or --import-card-v2, not both".into());
+        }
+        (None, None) => {
+            return Err("synth needs --spec <spec.json> or --import-card-v2 <card.json>".into());
+        }
+    };
+    if let Some(ref forced_trunk) = trunk {
+        spec.target_trunk = forced_trunk.clone();
+    }
+    if spec.target_trunk == "base" {
+        eprintln!("{}", crate::serve::BASE_TRUNK_EXPERIMENTAL_NOTICE);
+    }
+
+    let bpath = basis_path
+        .or_else(|| find_basis_for_trunk(&spec.target_trunk))
+        .ok_or("synth: no --basis provided and no matching basis bank found")?;
+    let basis_label = bpath
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| bpath.display().to_string());
+
+    let cfg = match config_path.as_deref() {
+        Some(p) => crate::reference::config::TextConfig::load(p)?,
+        None => default_text_config(),
+    };
+    let basis = BasisBank::load(&bpath, &cfg)?;
+
+    let uce_loaded = match uce_dir.or_else(resolve_default_uce_dir) {
+        Some(d) => Some(UceGemma::load(&d)?),
+        None => None,
+    };
+
+    let rep = synthesize_cartridge(
+        &spec,
+        &basis,
+        uce_loaded.as_ref(),
+        harvest_model.as_deref(),
+        config_path.as_deref(),
+        threads,
+        &out_dir,
+    )?;
+
+    let summary = json!({
+        "id": spec.id,
+        "target_trunk": spec.target_trunk,
+        "basis": basis_label,
+        "out_dir": rep.out_dir,
+        "elapsed_ms": (rep.elapsed_ms * 10.0).round() / 10.0,
+        "uce_ms": (rep.uce_ms * 10.0).round() / 10.0,
+        "used_uce": rep.used_uce,
+        "used_harvest": rep.used_harvest,
+        "folded_turn_stem": rep.folded_turn_stem,
+        "adapter_bytes": rep.adapter_bytes,
+        "knobs_bytes": rep.knobs_bytes,
+        "active_knobs": rep.active_knobs,
+        "voice_weights": rep.voice_weights,
+        "uce_tags": rep.uce_tags,
+    });
+
+    if let Some(jp) = json_out {
+        if let Some(parent) = jp.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(&jp, serde_json::to_string_pretty(&summary).unwrap() + "\n")
+            .map_err(|e| format!("{}: {e}", jp.display()))?;
+    }
+
+    println!(
+        "inkpot synth: {} -> {} ({:.1} ms; adapter={:.1} KB, knobs={:.1} KB, trunk={}, basis={}, turn_stem={}, knobs={})",
+        spec.id,
+        Path::new(&rep.out_dir).display(),
+        rep.elapsed_ms,
+        rep.adapter_bytes as f64 / 1024.0,
+        rep.knobs_bytes as f64 / 1024.0,
+        spec.target_trunk,
+        basis_label,
+        rep.folded_turn_stem,
+        rep.active_knobs.join(","),
+    );
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_basis_for_trunk_resolves_base_instruct_env_home_and_fallback() {
+        let tmp = std::env::temp_dir().join(format!("inkpot-basis-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cwd = tmp.join("cwd");
+        let home = tmp.join("home");
+        let env_dir = tmp.join("env");
+        std::fs::create_dir_all(cwd.join("artifacts")).unwrap();
+        std::fs::create_dir_all(home.join(".inkpot")).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+
+        let cwd_inst = cwd.join("artifacts/inkpot-basis-v1.safetensors");
+        let cwd_base = cwd.join("artifacts/inkpot-basis-base-v1.safetensors");
+        let home_base = home.join(".inkpot/inkpot-basis-base-v1.safetensors");
+        let env_base = env_dir.join("custom-base.safetensors");
+        let env_inst = env_dir.join("custom-inst.safetensors");
+        std::fs::write(&cwd_inst, b"inst").unwrap();
+
+        // 1. No base basis present -> "base" falls back cleanly to instruct basis!
+        assert_eq!(
+            find_basis_for_trunk_with("base", None, None, Some(home.clone()), Some(&cwd), false),
+            Some(cwd_inst.clone())
+        );
+        assert_eq!(
+            find_basis_for_trunk_with("instruct", None, None, Some(home.clone()), Some(&cwd), false),
+            Some(cwd_inst.clone())
+        );
+
+        // 2. ~/.inkpot/inkpot-basis-base-v1.safetensors takes precedence over fallback for "base"
+        std::fs::write(&home_base, b"home-base").unwrap();
+        assert_eq!(
+            find_basis_for_trunk_with("base", None, None, Some(home.clone()), Some(&cwd), false),
+            Some(home_base.clone())
+        );
+
+        // 3. ./artifacts/inkpot-basis-base-v1.safetensors beats ~/.inkpot
+        std::fs::write(&cwd_base, b"cwd-base").unwrap();
+        assert_eq!(
+            find_basis_for_trunk_with("base", None, None, Some(home.clone()), Some(&cwd), false),
+            Some(cwd_base.clone())
+        );
+
+        // 4. INKPOT_BASIS_BASE / INKPOT_BASIS env overrides win
+        std::fs::write(&env_base, b"env-base").unwrap();
+        std::fs::write(&env_inst, b"env-inst").unwrap();
+        assert_eq!(
+            find_basis_for_trunk_with(
+                "base",
+                Some(env_base.display().to_string()),
+                Some(env_inst.display().to_string()),
+                Some(home.clone()),
+                Some(&cwd),
+                false,
+            ),
+            Some(env_base)
+        );
+        assert_eq!(
+            find_basis_for_trunk_with(
+                "mini",
+                Some(cwd_base.display().to_string()),
+                Some(env_inst.display().to_string()),
+                Some(home),
+                Some(&cwd),
+                false,
+            ),
+            Some(env_inst)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_trunk_base_overrides_instruct_spec_target_trunk() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let spec_path = root.join("examples/characters/noir_detective/spec.json");
+        let base_basis = root.join("artifacts/inkpot-basis-base-v1.safetensors");
+        if !spec_path.is_file() || !base_basis.is_file() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("inkpot-m2-trunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let out_dir = tmp.join("noir_base");
+        let rep_json = tmp.join("report.json");
+        let args: Vec<String> = [
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--trunk",
+            "base",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--json",
+            rep_json.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(cli(&args).unwrap());
+        let rep: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rep_json).unwrap()).unwrap();
+        assert_eq!(rep["target_trunk"], "base");
+        assert_eq!(rep["folded_turn_stem"], true);
+        assert_eq!(rep["basis"], "inkpot-basis-base-v1.safetensors");
+
+        let char_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("character.json")).unwrap())
+                .unwrap();
+        assert_eq!(char_json["target_trunk"], "base");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,0 +1,5 @@
+# The CPU reference calls f32::mul_add. The default x86-64 target has no FMA feature, so each call
+# becomes a libm call (~13x slower on x86-64 AVX-512/FMA CPUs; logits are bit-equal either way).
+# Scoped to Linux x86-64; the Apple Silicon macOS build is untouched.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=native"]
