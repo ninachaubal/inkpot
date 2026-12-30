@@ -144,8 +144,8 @@ pub fn build_char_agent_system_prompt(spec: &CharacterSpec) -> String {
          - Brand-new character from scratch: ALWAYS call `new_character` FIRST (wipes prior anchors, UCE pins, world, custom pad, and resets dials to 0.0). Use `set_identity` only to refine the active character (or pass `reset: true`).\n\
          - Inspect & sculpt: use `get_character_spec` to inspect, `set_world` for era/role/fourth_wall/notes, `set_dials` for resting dials (keep well-balanced in roughly [-1.5, +1.5] unless extremes are asked for; clamped to [-2.0, +2.0]), and `set_v2_fields` for Card V2 metadata.\n\
          - Dialogue anchors: use `add_dialogue_anchor` (and `remove_dialogue_anchor` to prune). Write vivid, grounded, strictly in-character `gold` replies free of AI-slop clichés (\"delve\", \"tapestry\", \"it's not X, it's Y\", \"How can I assist you today?\"); add realistic clichés the character should reject as `anti_slop` anchors.\n\
-         - Voice & custom pad: use `search_uce_concepts` to find real UCE `language_structure` concepts, `set_uce_voice` to pin archetypes or `[id] description` concepts, and `set_custom_pad` to configure a character-specific 2D XY pad with contrastive positive/negative examples.\n\
-         - Finish live: call `synthesize_character` once identity, world, dials, and anchors are ready (or whenever asked) to compile and hot-reload the live cartridge, then give the user a crisp backstage summary of what you fitted.\n\
+         - Voice & custom XY pad (REQUIRED on every new character): use `search_uce_concepts` to find real UCE `language_structure` concepts and `set_uce_voice` to pin archetypes or `[id] description` concepts. ALWAYS call `set_custom_pad` (`enabled: true`) when creating a new character — the custom 2D XY pad is a signature character differentiator. Invent two vivid, character-specific tensions for `x_label` and `y_label` (e.g. `'Hearth Warmth ↔ Old-Forest Dread'` or `'Street Hustle ↔ Quiet Devotion'`) with 2–3 grounded, in-voice contrastive examples in each of `x_positives`, `x_negatives`, `y_positives`, and `y_negatives`.\n\
+         - Finish live: call `synthesize_character` once identity, world, dials, anchors, and the custom XY pad are ready (or whenever asked) to compile and hot-reload the live cartridge, then give the user a crisp backstage summary of what you fitted (including the custom XY pad axes).\n\
          \n\
          BUILT-IN VOICE ARCHETYPES (8): {archetypes}\n\
          CANONICAL DIALS (11, range [-2.0, +2.0]): {dials_summary}\n\
@@ -344,7 +344,7 @@ pub fn char_agent_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "set_custom_pad",
-                "description": "Configure the 4th live 2D XY custom pad (enabled flag, axis labels, and positive/negative anchor prompts).",
+                "description": "Configure the 4th live 2D XY custom pad (enabled flag, axis labels, and positive/negative anchor prompts). Always call with enabled=true and character-specific X/Y axes when creating a new character.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -936,7 +936,8 @@ fn exec_set_uce_voice(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome
 
 fn exec_set_custom_pad(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome {
     let mut updated = Vec::new();
-    if let Some(en) = args.get("enabled").and_then(Value::as_bool) {
+    let explicit_enabled = args.get("enabled").and_then(Value::as_bool);
+    if let Some(en) = explicit_enabled {
         spec.custom_pad.enabled = en;
         updated.push("enabled");
     }
@@ -967,6 +968,16 @@ fn exec_set_custom_pad(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcom
 
     if updated.is_empty() {
         return ToolExecOutcome::err("set_custom_pad", "provide at least one custom_pad field");
+    }
+    // If the model populated custom pad axes/examples without explicitly passing `enabled`,
+    // enable the custom pad automatically so it actually compiles into the cartridge.
+    if explicit_enabled.is_none()
+        && (!spec.custom_pad.x_label.is_empty()
+            || !spec.custom_pad.y_label.is_empty()
+            || !spec.custom_pad.x_positives.is_empty()
+            || !spec.custom_pad.y_positives.is_empty())
+    {
+        spec.custom_pad.enabled = true;
     }
 
     let state = if spec.custom_pad.enabled { "on" } else { "off" };
@@ -1092,6 +1103,27 @@ mod tests {
         }
         assert!(prompt.contains("[-1.5, +1.5]"));
         assert!(prompt.contains("synthesize_character"));
+        assert!(prompt.contains("REQUIRED on every new character"));
+        assert!(prompt.contains("ALWAYS call `set_custom_pad`"));
+    }
+
+    #[test]
+    fn set_custom_pad_auto_enables_when_axes_provided_and_respects_explicit_false() {
+        let mut spec = CharacterSpec::default();
+        assert!(!spec.custom_pad.enabled);
+
+        let r = execute_char_tool(
+            &mut spec,
+            &[],
+            "set_custom_pad",
+            r#"{"x_label":"Hearth ↔ Dread","x_positives":["Warm oven light"],"x_negatives":["Cold iron fog"],"y_label":"Playful ↔ Solemn","y_positives":["Light laugh"],"y_negatives":["Hushed vow"]}"#,
+        );
+        assert!(!r.is_error && r.mutated_spec);
+        assert!(spec.custom_pad.enabled, "omitting enabled should auto-enable when axes are populated");
+        assert_eq!(spec.custom_pad.x_label, "Hearth ↔ Dread");
+
+        let r_off = execute_char_tool(&mut spec, &[], "set_custom_pad", r#"{"enabled":false}"#);
+        assert!(!r_off.is_error && !spec.custom_pad.enabled);
     }
 
     #[test]
