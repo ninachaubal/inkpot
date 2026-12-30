@@ -12,7 +12,7 @@ usage:
                 [--agent-workspace-tools]
                 [--server http://127.0.0.1:18431] [--trunk auto|instruct|base]
                 [--agent-server http://127.0.0.1:18432] [--agent-model inkling-2-mini]
-                [--ckpt <dir>] [--pack <f>|--no-pack] [--kv half|f32] [--max-ctx 8192]
+                [--ckpt <dir>] [--pack <f>|--no-pack] [--kv half|f32] [--max-ctx <auto>]
                 [--default-effort low|minimal|medium|high|max|<0..1>]
                 [--backend metal|ref] [--threads 12] [--dump-screens <out_dir>]
       interactive ratatui character studio (Chat <-> Character, 3+1 2D XY pads, Inkblot ^W, A/B Split).

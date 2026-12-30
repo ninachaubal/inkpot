@@ -102,7 +102,7 @@ You can also import any SillyTavern Character Card V2 (`.png` or `.json`):
 ```
 
 ### 5. Launch `inkpot studio`
-Launch directly with an in-process embedded server (uses Metal `--slots 4 --batch 2 --default-effort low` on macOS, or `--backend ref` on Linux; `--characters` defaults to `./characters` if omitted):
+Launch directly with an in-process embedded server (uses Metal `--slots 3 --batch 2 --default-effort low` with RAM-aware `--max-ctx` — e.g. `65536` on 32 GiB Macs — on macOS, or `--backend ref --max-ctx 8192` on Linux; `--characters` defaults to `./characters` if omitted):
 ```bash
 ./target/release/inkpot studio ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors \
   --characters ~/.inkpot/characters --workspace .
@@ -132,8 +132,9 @@ Or attach to a running `inkpot serve` instance:
 **macOS (Metal):**
 ```bash
 # --default-effort low keeps interactive chat responsive; serve defaults to max for evals
+# --max-ctx auto-scales with physical RAM on Metal (65536 on 32 GiB Macs)
 ./target/release/inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors \
-  --characters ~/.inkpot/characters --port 18431 --slots 4 --batch 2 --default-effort low
+  --characters ~/.inkpot/characters --port 18431 --slots 3 --batch 2 --default-effort low
 ```
 
 **Linux (CPU reference):**

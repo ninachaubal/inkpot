@@ -57,6 +57,72 @@ pub fn memory_free_percent() -> Option<i32> {
     sysctl_i32("kern.memorystatus_level")
 }
 
+/// Parse `MemTotal:` from Linux `/proc/meminfo` into bytes.
+#[allow(dead_code)]
+pub(crate) fn parse_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let val: u64 = parts.next()?.parse().ok()?;
+        let unit = parts.next().unwrap_or("kB");
+        let mult: u64 = match unit {
+            "kB" | "KB" => 1024,
+            "mB" | "MB" => 1024 * 1024,
+            "gB" | "GB" => 1024 * 1024 * 1024,
+            "B" => 1,
+            _ => 1024,
+        };
+        return val.checked_mul(mult);
+    }
+    None
+}
+
+/// Total physical RAM in bytes (`sysctl hw.memsize` on macOS, `/proc/meminfo` on Linux).
+pub fn physical_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        sysctl_u64("hw.memsize")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_meminfo_total_bytes(&text)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// RAM-aware default `--max-ctx` tiers for Apple Silicon Metal (`--kv half`):
+/// - `>= 48 GiB` RAM: `131072` (128k)
+/// - `>= 28 GiB` RAM (32 / 36 GB Macs): `65536` (64k, ~2.33 GiB/slot)
+/// - `>= 20 GiB` RAM (24 GB Macs): `32768` (32k)
+/// - `< 20 GiB` RAM (16 GB Macs): `16384` (16k)
+/// - Unreadable / unknown RAM: fallback `8192`.
+pub fn default_max_ctx_for_ram_bytes(ram_bytes: Option<u64>) -> usize {
+    let Some(bytes) = ram_bytes else {
+        return 8192;
+    };
+    const GIB: u64 = 1 << 30;
+    if bytes >= 48 * GIB {
+        131_072
+    } else if bytes >= 28 * GIB {
+        65_536
+    } else if bytes >= 20 * GIB {
+        32_768
+    } else {
+        16_384
+    }
+}
+
+/// Auto-detected default `--max-ctx` for Metal (`serve` and `studio` on macOS).
+pub fn default_metal_max_ctx() -> usize {
+    default_max_ctx_for_ram_bytes(physical_memory_bytes())
+}
+
 /// CPU clusters, fastest first: (name, physical cores).
 pub fn perf_levels() -> Vec<(String, u32)> {
     let n = sysctl_i32("hw.nperflevels").unwrap_or(0);
@@ -109,4 +175,33 @@ pub fn footprint_self_tool() -> Option<(u64, u64)> {
     let v: serde_json::Value = serde_json::from_str(&text?).ok()?;
     let aux = &v["processes"][0]["auxiliary"];
     Some((aux["phys_footprint"].as_u64()?, aux["phys_footprint_peak"].as_u64()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_max_ctx_ram_tiers_and_fallback() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_max_ctx_for_ram_bytes(None), 8192);
+        assert_eq!(default_max_ctx_for_ram_bytes(Some(16 * GIB)), 16_384);
+        assert_eq!(default_max_ctx_for_ram_bytes(Some(19 * GIB)), 16_384);
+        assert_eq!(default_max_ctx_for_ram_bytes(Some(20 * GIB)), 32_768);
+        assert_eq!(default_max_ctx_for_ram_bytes(Some(24 * GIB)), 32_768);
+        assert_eq!(default_max_ctx_for_ram_bytes(Some(28 * GIB)), 65_536);
+        assert_eq!(default_max_ctx_for_ram_bytes(Some(32 * GIB)), 65_536);
+        assert_eq!(default_max_ctx_for_ram_bytes(Some(36 * GIB)), 65_536);
+        assert_eq!(default_max_ctx_for_ram_bytes(Some(48 * GIB)), 131_072);
+        assert_eq!(default_max_ctx_for_ram_bytes(Some(64 * GIB)), 131_072);
+    }
+
+    #[test]
+    fn parse_meminfo_and_detect_host_ram() {
+        let sample = "MemTotal:       33554432 kB\nMemFree:        12345678 kB\n";
+        assert_eq!(parse_meminfo_total_bytes(sample), Some(32 * (1 << 30)));
+        assert_eq!(parse_meminfo_total_bytes("MemFree: 100 kB\n"), None);
+        let host = physical_memory_bytes();
+        assert!(host.is_some_and(|b| b > 0), "expected positive host RAM bytes, got {host:?}");
+    }
 }

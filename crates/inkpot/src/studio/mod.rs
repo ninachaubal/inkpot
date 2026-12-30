@@ -43,7 +43,7 @@ usage:
                 [--agent-workspace-tools]
                 [--server http://127.0.0.1:18431] [--trunk auto|instruct|base]
                 [--agent-server http://127.0.0.1:18432] [--agent-model inkling-2-mini]
-                [--ckpt <dir>] [--pack <f>|--no-pack] [--kv half|f32] [--max-ctx 8192]
+                [--ckpt <dir>] [--pack <f>|--no-pack] [--kv half|f32] [--max-ctx <auto>]
                 [--default-effort low|minimal|medium|high|max|<0..1>]
                 [--backend metal|ref] [--threads 12]
                 [--dump-screens <out_dir>]
@@ -69,7 +69,8 @@ usage:
     returns at the deadline).
   - With --server <url>: connects to a running `inkpot serve` instance.
   - With <model.safetensors> (no --server): starts `inkpot serve` in-process on an ephemeral
-    127.0.0.1:0 port (--slots 4 --batch 2 --default-effort low on Metal, --backend ref on Linux).
+    127.0.0.1:0 port (--slots 3 --batch 2 --default-effort low and RAM-aware --max-ctx on Metal,
+    --backend ref --max-ctx 8192 on Linux).
   - With --dump-screens <out_dir>: renders the 4 demo screens headlessly via TestBackend
     (128x38) to <out_dir>/{chat_live,chat_ab_split,character_sheet,character_agent}.{svg,png} and exits.
 ";
@@ -95,6 +96,19 @@ pub struct Args {
     pub backend: Option<String>,
     pub threads: usize,
     pub dump_screens: Option<PathBuf>,
+}
+
+/// Default `--max-ctx` for `inkpot studio`: RAM-aware on macOS Metal, lightweight `8192` on
+/// non-macOS (`--backend ref`). Explicit `--max-ctx <N>` always overrides this default.
+pub fn default_studio_max_ctx() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        crate::sys::default_metal_max_ctx()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        8192
+    }
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -131,7 +145,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         pack: f.take("pack").map(PathBuf::from),
         no_pack: f.switch("no-pack"),
         kv: f.take("kv"),
-        max_ctx: f.num("max-ctx")?.unwrap_or(8192),
+        max_ctx: f.num("max-ctx")?.unwrap_or_else(default_studio_max_ctx),
         default_effort: f.take("default-effort").unwrap_or_else(|| "low".into()),
         backend: f.take("backend"),
         threads: f.num("threads")?.unwrap_or(12),
@@ -205,6 +219,7 @@ pub fn run(a: &Args) -> Result<bool, String> {
     };
 
     let mut app = App::new(client, a.characters.clone(), a.workspace.clone())
+        .with_max_ctx(a.max_ctx)
         .with_allow_bash(a.allow_bash)
         .with_agent_workspace_tools(a.agent_workspace_tools);
     if let Some(ref url) = a.agent_server {
@@ -234,7 +249,7 @@ fn launch_in_process_server(a: &Args, model_path: &std::path::Path) -> Result<st
         .unwrap_or_else(|| model_path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
     let kv = crate::gpu::engine::KvFormat::parse(a.kv.as_deref().unwrap_or("half"))?;
     eprintln!(
-        "studio: starting in-process Metal server (--slots 4 --batch 2, max-ctx {}, kv {})...",
+        "studio: starting in-process Metal server (--slots 3 --batch 2, max-ctx {}, kv {})...",
         a.max_ctx,
         kv.name()
     );
@@ -258,7 +273,7 @@ fn launch_in_process_server(a: &Args, model_path: &std::path::Path) -> Result<st
         abort_under: 15,
         start_min: 50,
         max_body: 64 << 20,
-        slots: 4,
+        slots: 3,
         batch: 2,
         mix_chunk: 256,
         prefill_share: 0.5,

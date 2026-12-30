@@ -19,7 +19,7 @@ Implementation lives in `crates/inkpot/src/serve/`.
 ## Running on macOS (Metal)
 
 ```bash
-inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors [--port 18431] [--max-ctx 8192] \
+inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors [--port 18431] [--max-ctx <auto>] \
     [--chunk 512] [--kv half|f32] [--pack <file.inkpack> | --no-pack] [--sampler f32|exact] \
     [--ckpt <dir>] [--model-id inkling-2-mini] [--no-reuse] [--exact-resume] \
     [--idle-release <s>] [--max-lifetime <s>] [--pidfile <f>] [--record <dir>] \
@@ -39,10 +39,12 @@ inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors [--port 18
   absent (as in `Inkling-2-Mini-Base`, emitting an experimental notice on stderr). `GET /health`
   reports `"trunk": "instruct" | "base"`. When `--model-id` is omitted, it defaults to
   `inkling-2-mini` on Instruct and `inkling-2-mini-base` on Base.
-- `--max-ctx`: maximum sequence positions per session (prompt + completion). At `8192`, each
-  allocated session uses `444 MB` (`~0.44 GiB`) with the default `--kv half`, or `880 MB` with
-  `--kv f32` (`1,954 MB` at `24576` with f32). A prompt of `>= --max-ctx` tokens returns HTTP `400`.
-  A `max_tokens` larger than remaining room is clamped cleanly at `--max-ctx` (`finish_reason: "length"`).
+- `--max-ctx`: maximum sequence positions per session (prompt + completion). When omitted on macOS
+  Metal, auto-scales with physical RAM (`16384` under `20 GiB`, `32768` at `>= 20 GiB`, `65536` at
+  `>= 28 GiB`, `131072` at `>= 48 GiB`, fallback `8192`). With `--kv half`, each allocated session
+  uses `444 MB` (`~0.44 GiB`) at `8192` or `~2.33 GiB` at `65536` (`880 MB` at `8192` / `1,954 MB`
+  at `24576` with `--kv f32`). A prompt of `>= --max-ctx` tokens returns HTTP `400`. A `max_tokens`
+  larger than remaining room is clamped cleanly at `--max-ctx` (`finish_reason: "length"`).
 - `--chunk`: batched prefill chunk size (default `512`; allocates a `296 MB` arena once at load).
 - `--kv half|f32` (default **`half`**): KV cache storage format. `half` stores IEEE FP16 keys and
   values (halving KV bytes and decode attention reads; K and V are still computed in f32 before

@@ -323,6 +323,9 @@ pub struct Thread {
     pub id: u64,
     pub title: String,
     pub turns: Vec<ChatTurn>,
+    pub compacted_from: usize,
+    pub last_prompt_tokens: usize,
+    pub last_usage_prompt_chars: usize,
     pub chat_scroll: u16,
     pub composer: String,
     pub composer_cursor: usize,
@@ -483,6 +486,171 @@ pub fn is_pad_overdrive(x: f32, y: f32) -> bool {
     (x * x + y * y).sqrt() > 1.45 || x.abs() > 1.5 || y.abs() > 1.5
 }
 
+/// Saved per-character Inkblot conversation state.
+#[derive(Clone, Debug, Default)]
+pub struct AgentThreadState {
+    pub turns: Vec<AgentTurn>,
+    pub compacted_from: usize,
+    pub last_prompt_tokens: usize,
+    pub last_usage_prompt_chars: usize,
+    pub last_spec_id: String,
+    pub last_spec_hash: u64,
+}
+
+/// Chunked compaction policy: stay 100% append-only until estimated prompt tokens cross 85% of
+/// `max_ctx` (or `max_ctx - 2048`, whichever is tighter), then compact in one chunk down to ~40%
+/// at clean user-turn boundaries so KV-cache prefixes stay intact between compactions.
+pub const COMPACT_TRIGGER_PCT: usize = 85;
+pub const COMPACT_TARGET_PCT: usize = 40;
+pub const COMPACT_HEADROOM_RESERVE: usize = 2048;
+pub const INKBLOT_COMPACT_NOTE: &str =
+    "[Earlier sculpting turns compacted — call get_character_spec if you need the full live spec.]";
+
+/// Conservative char-to-token estimator (`ceil(chars / 3)`) so compaction always fires BEFORE
+/// the server's `prompt.len() >= max_ctx` HTTP 400 check.
+pub(crate) fn estimate_tokens_from_chars(chars: usize) -> usize {
+    chars.saturating_add(2) / 3
+}
+
+/// Prompt-token threshold at which chunked compaction triggers (`min(85% of max_ctx, max_ctx - 2048)`).
+pub(crate) fn compaction_threshold(max_ctx: usize) -> usize {
+    let pct85 = (max_ctx.saturating_mul(COMPACT_TRIGGER_PCT)) / 100;
+    let reserve = COMPACT_HEADROOM_RESERVE.min(max_ctx / 2);
+    pct85.min(max_ctx.saturating_sub(reserve))
+}
+
+/// Target prompt-token budget after a chunked compaction (`~40% of max_ctx`).
+pub(crate) fn compaction_target(max_ctx: usize) -> usize {
+    (max_ctx.saturating_mul(COMPACT_TARGET_PCT)) / 100
+}
+
+fn tool_calls_wire_chars(tool_calls: &[ToolCallRecord]) -> usize {
+    tool_calls
+        .iter()
+        .map(|tc| tc.id.len() + tc.name.len() + tc.arguments.len() + 32)
+        .sum()
+}
+
+fn chat_turn_wire_chars(t: &ChatTurn) -> usize {
+    if t.role == "assistant" && t.content.is_empty() && t.tool_calls.is_empty() {
+        return 0;
+    }
+    let name_len = if t.role == "tool" {
+        t.speaker.len() + 8
+    } else {
+        0
+    };
+    t.content.len() + 24 + name_len + tool_calls_wire_chars(&t.tool_calls)
+}
+
+fn agent_turn_wire_chars(t: &AgentTurn) -> usize {
+    if t.role == "assistant" && t.content.is_empty() && t.tool_calls.is_empty() {
+        return 0;
+    }
+    let content_len = if t.role == "user" {
+        t.wire_content.as_deref().unwrap_or(&t.content).len()
+    } else {
+        t.content.len()
+    };
+    let name_len = if t.role == "tool" {
+        t.speaker.len() + 8
+    } else {
+        0
+    };
+    content_len + 24 + name_len + tool_calls_wire_chars(&t.tool_calls)
+}
+
+/// Decide whether to advance `compacted_from` to a clean `"user"` turn-group boundary.
+/// Returns `None` while estimated prompt tokens remain below `compaction_threshold(max_ctx)`
+/// (keeping the wire payload 100% append-only for KV-cache prefix reuse).
+#[allow(clippy::too_many_arguments)]
+fn plan_chunked_compaction<F, G>(
+    len: usize,
+    role_of: F,
+    wire_chars_of: G,
+    compacted_from: usize,
+    fixed_overhead_chars: usize,
+    boundary_note_chars: usize,
+    max_ctx: usize,
+    last_prompt_tokens: usize,
+    last_usage_prompt_chars: usize,
+) -> Option<usize>
+where
+    F: Fn(usize) -> &'static str,
+    G: Fn(usize) -> usize,
+{
+    if max_ctx < 16 || len == 0 {
+        return None;
+    }
+    let start = compacted_from.min(len);
+    let mut active_chars = fixed_overhead_chars;
+    if start > 0 {
+        active_chars = active_chars.saturating_add(boundary_note_chars);
+    }
+    for i in start..len {
+        active_chars = active_chars.saturating_add(wire_chars_of(i));
+    }
+
+    let est_tokens = if last_prompt_tokens > 0 && active_chars >= last_usage_prompt_chars {
+        last_prompt_tokens.saturating_add(estimate_tokens_from_chars(
+            active_chars - last_usage_prompt_chars,
+        ))
+    } else {
+        estimate_tokens_from_chars(active_chars)
+    };
+
+    if est_tokens < compaction_threshold(max_ctx) {
+        return None;
+    }
+
+    let last_user_idx = (start..len).rev().find(|&i| role_of(i) == "user")?;
+    if last_user_idx <= start {
+        return None;
+    }
+
+    // Build suffix character totals so each candidate user-turn boundary is evaluated in O(1).
+    let mut suffix_chars = vec![0usize; len + 1];
+    for i in (start..len).rev() {
+        suffix_chars[i] = suffix_chars[i + 1].saturating_add(wire_chars_of(i));
+    }
+
+    let target = compaction_target(max_ctx);
+    let mut chosen = last_user_idx;
+    for cand in (start + 1)..=last_user_idx {
+        if role_of(cand) != "user" {
+            continue;
+        }
+        let kept_chars = fixed_overhead_chars
+            .saturating_add(boundary_note_chars)
+            .saturating_add(suffix_chars[cand]);
+        let heur = estimate_tokens_from_chars(kept_chars);
+        let scaled = if last_prompt_tokens > 0 && last_usage_prompt_chars > 0 {
+            ((kept_chars as u128).saturating_mul(last_prompt_tokens as u128)
+                / (last_usage_prompt_chars as u128)) as usize
+        } else {
+            0
+        };
+        if heur.max(scaled) <= target {
+            chosen = cand;
+            break;
+        }
+    }
+
+    (chosen > start).then_some(chosen)
+}
+
+/// Deterministic FNV-1a 64-bit fingerprint of a `CharacterSpec` JSON serialization so Inkblot can
+/// detect UI-side spec edits without embedding the live spec into the system prompt.
+pub(crate) fn spec_fingerprint(spec: &CharacterSpec) -> u64 {
+    let bytes = serde_json::to_vec(spec).unwrap_or_default();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 /// Complete `inkpot studio` application state.
 pub struct App {
     pub should_quit: bool,
@@ -497,6 +665,7 @@ pub struct App {
     // Server & characters
     pub client: Option<Client>,
     pub server_trunk: String,
+    pub server_max_ctx: usize,
     pub health_characters: Vec<String>,
     pub agent_client: Option<Client>,
     pub agent_model: String,
@@ -520,6 +689,10 @@ pub struct App {
     pub active_thread_idx: BTreeMap<String, usize>,
     pub next_thread_id: u64,
     pub turns: Vec<ChatTurn>,
+    pub chat_compacted_from: usize,
+    pub chat_last_prompt_tokens: usize,
+    pub chat_last_usage_prompt_chars: usize,
+    pub chat_pending_wire_chars: usize,
     pub split: Option<SplitState>,
     pub tools: ToolRegistry,
     pub tool_rounds_used: usize,
@@ -546,8 +719,14 @@ pub struct App {
     pub char_agent_tab_open: bool,
     pub last_char_width: u16,
     pub agent_turns: Vec<AgentTurn>,
-    pub agent_histories: BTreeMap<String, Vec<AgentTurn>>,
+    pub agent_compacted_from: usize,
+    pub agent_last_prompt_tokens: usize,
+    pub agent_last_usage_prompt_chars: usize,
+    pub agent_pending_wire_chars: usize,
+    pub agent_histories: BTreeMap<String, AgentThreadState>,
     pub agent_history_char_id: String,
+    pub agent_last_spec_id: String,
+    pub agent_last_spec_hash: u64,
     pub agent_composer: String,
     pub agent_composer_cursor: usize,
     pub agent_scroll: u16,
@@ -602,6 +781,19 @@ impl App {
         self
     }
 
+    pub fn with_max_ctx(mut self, max_ctx: usize) -> Self {
+        if self.client.is_none() && max_ctx >= 16 {
+            self.server_max_ctx = max_ctx;
+        }
+        self
+    }
+
+    pub fn set_server_max_ctx(&mut self, max_ctx: usize) {
+        if max_ctx >= 16 {
+            self.server_max_ctx = max_ctx;
+        }
+    }
+
     pub fn is_agent_blocked_on_base(&self) -> bool {
         self.server_trunk == "base" && self.agent_client.is_none()
     }
@@ -648,6 +840,7 @@ impl App {
             show_thinking: false,
             client,
             server_trunk: "instruct".into(),
+            server_max_ctx: 8192,
             health_characters: Vec::new(),
             agent_client: None,
             agent_model: "inkling-2-mini".into(),
@@ -667,6 +860,10 @@ impl App {
             active_thread_idx: BTreeMap::new(),
             next_thread_id: 1,
             turns: Vec::new(),
+            chat_compacted_from: 0,
+            chat_last_prompt_tokens: 0,
+            chat_last_usage_prompt_chars: 0,
+            chat_pending_wire_chars: 0,
             split: None,
             tools: ToolRegistry::with_workspace(workspace),
             tool_rounds_used: 0,
@@ -691,8 +888,14 @@ impl App {
             char_agent_tab_open: false,
             last_char_width: 128,
             agent_turns: Vec::new(),
+            agent_compacted_from: 0,
+            agent_last_prompt_tokens: 0,
+            agent_last_usage_prompt_chars: 0,
+            agent_pending_wire_chars: 0,
             agent_histories: BTreeMap::new(),
             agent_history_char_id: String::new(),
+            agent_last_spec_id: String::new(),
+            agent_last_spec_hash: 0,
             agent_composer: String::new(),
             agent_composer_cursor: 0,
             agent_scroll: 0,
@@ -952,6 +1155,9 @@ impl App {
                 } else {
                     "instruct".into()
                 };
+                if h.max_ctx >= 16 {
+                    self.server_max_ctx = h.max_ctx;
+                }
                 self.health_characters = h.characters;
             }
             if let Ok(ms) = c.list_models() {
@@ -1058,12 +1264,19 @@ impl App {
         if let Some(list) = self.char_threads.get_mut(&cid) {
             if let Some(th) = list.get_mut(idx) {
                 th.turns = std::mem::take(&mut self.turns);
+                th.compacted_from = self.chat_compacted_from;
+                th.last_prompt_tokens = self.chat_last_prompt_tokens;
+                th.last_usage_prompt_chars = self.chat_last_usage_prompt_chars;
                 th.chat_scroll = self.chat_scroll;
                 th.composer = std::mem::take(&mut self.composer);
                 th.composer_cursor = self.composer_cursor;
                 th.split = self.split.take();
             }
         }
+        self.chat_compacted_from = 0;
+        self.chat_last_prompt_tokens = 0;
+        self.chat_last_usage_prompt_chars = 0;
+        self.chat_pending_wire_chars = 0;
         self.chat_scroll = 0;
         self.composer_cursor = 0;
         self.tool_rounds_used = 0;
@@ -1082,12 +1295,20 @@ impl App {
         self.active_thread_char_id = char_id.to_string();
         if let Some(th) = self.char_threads.get_mut(char_id).and_then(|v| v.get_mut(idx)) {
             self.turns = std::mem::take(&mut th.turns);
+            self.chat_compacted_from = th.compacted_from.min(self.turns.len());
+            self.chat_last_prompt_tokens = th.last_prompt_tokens;
+            self.chat_last_usage_prompt_chars = th.last_usage_prompt_chars;
+            self.chat_pending_wire_chars = 0;
             self.chat_scroll = th.chat_scroll;
             self.composer = std::mem::take(&mut th.composer);
             self.composer_cursor = th.composer_cursor.min(self.composer.len());
             self.split = th.split.take();
         } else {
             self.turns.clear();
+            self.chat_compacted_from = 0;
+            self.chat_last_prompt_tokens = 0;
+            self.chat_last_usage_prompt_chars = 0;
+            self.chat_pending_wire_chars = 0;
             self.chat_scroll = 0;
             self.composer.clear();
             self.composer_cursor = 0;
@@ -1200,6 +1421,10 @@ impl App {
             self.cancel_streaming();
         }
         self.turns.clear();
+        self.chat_compacted_from = 0;
+        self.chat_last_prompt_tokens = 0;
+        self.chat_last_usage_prompt_chars = 0;
+        self.chat_pending_wire_chars = 0;
         self.split = None;
         self.chat_scroll = 0;
         self.tool_rounds_used = 0;
@@ -1233,6 +1458,10 @@ impl App {
         }
         let next_idx = cur.saturating_sub(1);
         self.turns.clear();
+        self.chat_compacted_from = 0;
+        self.chat_last_prompt_tokens = 0;
+        self.chat_last_usage_prompt_chars = 0;
+        self.chat_pending_wire_chars = 0;
         self.composer.clear();
         self.composer_cursor = 0;
         self.split = None;
@@ -1366,18 +1595,43 @@ impl App {
         self.cancel_agent_streaming();
         if !self.agent_history_char_id.is_empty() {
             let old_turns = std::mem::take(&mut self.agent_turns);
+            let old_compacted_from = std::mem::replace(&mut self.agent_compacted_from, 0);
+            let old_last_prompt_tokens = std::mem::replace(&mut self.agent_last_prompt_tokens, 0);
+            let old_last_usage_chars = std::mem::replace(&mut self.agent_last_usage_prompt_chars, 0);
+            let old_spec_id = std::mem::take(&mut self.agent_last_spec_id);
+            let old_spec_hash = std::mem::replace(&mut self.agent_last_spec_hash, 0);
             if old_turns.is_empty() {
                 self.agent_histories.remove(&self.agent_history_char_id);
             } else {
-                self.agent_histories
-                    .insert(self.agent_history_char_id.clone(), old_turns);
+                self.agent_histories.insert(
+                    self.agent_history_char_id.clone(),
+                    AgentThreadState {
+                        turns: old_turns,
+                        compacted_from: old_compacted_from,
+                        last_prompt_tokens: old_last_prompt_tokens,
+                        last_usage_prompt_chars: old_last_usage_chars,
+                        last_spec_id: old_spec_id,
+                        last_spec_hash: old_spec_hash,
+                    },
+                );
             }
         }
-        self.agent_turns = self
-            .agent_histories
-            .get(new_char_id)
-            .cloned()
-            .unwrap_or_default();
+        if let Some(saved) = self.agent_histories.get(new_char_id).cloned() {
+            self.agent_turns = saved.turns;
+            self.agent_compacted_from = saved.compacted_from.min(self.agent_turns.len());
+            self.agent_last_prompt_tokens = saved.last_prompt_tokens;
+            self.agent_last_usage_prompt_chars = saved.last_usage_prompt_chars;
+            self.agent_last_spec_id = saved.last_spec_id;
+            self.agent_last_spec_hash = saved.last_spec_hash;
+        } else {
+            self.agent_turns.clear();
+            self.agent_compacted_from = 0;
+            self.agent_last_prompt_tokens = 0;
+            self.agent_last_usage_prompt_chars = 0;
+            self.agent_last_spec_id.clear();
+            self.agent_last_spec_hash = 0;
+        }
+        self.agent_pending_wire_chars = 0;
         self.agent_history_char_id = new_char_id.to_string();
         self.agent_scroll = 0;
         self.agent_tool_rounds_used = 0;
@@ -1430,17 +1684,73 @@ impl App {
         self.agent_streaming = false;
     }
 
-    fn build_char_agent_messages(&self) -> Vec<ChatMsg> {
-        let mut out = Vec::with_capacity(self.agent_turns.len() + 1);
+    fn agent_fixed_overhead_chars(&self) -> usize {
+        let sys_chars = build_char_agent_system_prompt_with_workspace(
+            &self.tools.workspace,
+            self.agent_workspace_tools,
+        )
+        .len()
+            + 24;
+        let tools_chars: usize = char_agent_all_tool_schemas(&self.tools, self.agent_workspace_tools)
+            .iter()
+            .map(|v| v.to_string().len())
+            .sum();
+        sys_chars.saturating_add(tools_chars)
+    }
+
+    fn current_agent_wire_chars(&self) -> usize {
+        let start = self.agent_compacted_from.min(self.agent_turns.len());
+        let mut total = self.agent_fixed_overhead_chars();
+        if start > 0 {
+            total = total.saturating_add(INKBLOT_COMPACT_NOTE.len() + 1);
+        }
+        for t in &self.agent_turns[start..] {
+            total = total.saturating_add(agent_turn_wire_chars(t));
+        }
+        total
+    }
+
+    /// Run chunked 85% -> 40% compaction on Inkblot's wire window (preserving full TUI scrollback
+    /// in `agent_turns` while advancing `agent_compacted_from` only at clean user-turn boundaries).
+    pub(crate) fn maybe_compact_char_agent(&mut self) -> bool {
+        let fixed = self.agent_fixed_overhead_chars();
+        let turns = &self.agent_turns;
+        let next = plan_chunked_compaction(
+            turns.len(),
+            |i| match turns[i].role.as_str() {
+                "user" => "user",
+                "tool" => "tool",
+                _ => "assistant",
+            },
+            |i| agent_turn_wire_chars(&turns[i]),
+            self.agent_compacted_from,
+            fixed,
+            INKBLOT_COMPACT_NOTE.len() + 1,
+            self.server_max_ctx,
+            self.agent_last_prompt_tokens,
+            self.agent_last_usage_prompt_chars,
+        );
+        if let Some(new_start) = next {
+            self.agent_compacted_from = new_start;
+            self.agent_last_prompt_tokens = 0;
+            self.agent_last_usage_prompt_chars = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn build_char_agent_messages(&self) -> Vec<ChatMsg> {
+        let start = self.agent_compacted_from.min(self.agent_turns.len());
+        let mut out = Vec::with_capacity(self.agent_turns.len().saturating_sub(start) + 1);
         out.push(ChatMsg::simple(
             "system",
             build_char_agent_system_prompt_with_workspace(
-                &self.spec,
                 &self.tools.workspace,
                 self.agent_workspace_tools,
             ),
         ));
-        for t in &self.agent_turns {
+        for (offset, t) in self.agent_turns[start..].iter().enumerate() {
             if t.role == "tool" {
                 out.push(ChatMsg {
                     role: "tool".into(),
@@ -1459,6 +1769,14 @@ impl App {
                         name: None,
                     });
                 }
+            } else if t.role == "user" {
+                let wire = t.wire_content.as_deref().unwrap_or(&t.content);
+                let content = if start > 0 && offset == 0 {
+                    format!("{INKBLOT_COMPACT_NOTE}\n{wire}")
+                } else {
+                    wire.to_string()
+                };
+                out.push(ChatMsg::simple("user", content));
             } else {
                 out.push(ChatMsg::simple(t.role.clone(), t.content.clone()));
             }
@@ -1474,7 +1792,13 @@ impl App {
         if trimmed == "/clear" {
             self.cancel_agent_streaming();
             self.agent_turns.clear();
+            self.agent_compacted_from = 0;
+            self.agent_last_prompt_tokens = 0;
+            self.agent_last_usage_prompt_chars = 0;
+            self.agent_pending_wire_chars = 0;
             self.agent_histories.remove(&self.agent_history_char_id);
+            self.agent_last_spec_id.clear();
+            self.agent_last_spec_hash = 0;
             self.agent_scroll = 0;
             self.agent_tool_rounds_used = 0;
             self.status_msg = Some("Cleared Inkblot chat".into());
@@ -1491,7 +1815,29 @@ impl App {
             self.cancel_agent_streaming();
         }
         self.agent_tool_rounds_used = 0;
-        self.agent_turns.push(AgentTurn::user(trimmed));
+        let cur_hash = spec_fingerprint(&self.spec);
+        let active_start = self.agent_compacted_from.min(self.agent_turns.len());
+        let is_first_turn = !self.agent_turns[active_start..]
+            .iter()
+            .any(|t| t.role == "user");
+        let spec_changed = self.agent_last_spec_id != self.spec.id
+            || self.agent_last_spec_hash != cur_hash;
+        if is_first_turn || spec_changed {
+            let display_name = if self.spec.name.trim().is_empty() {
+                self.spec.id.as_str()
+            } else {
+                self.spec.name.as_str()
+            };
+            let wire = format!(
+                "[Active workbench character: \"{}\" (id={}, trunk={}) — call get_character_spec to read its current spec before editing.]\n{}",
+                display_name, self.spec.id, self.spec.target_trunk, trimmed
+            );
+            self.agent_turns.push(AgentTurn::user_with_wire(trimmed, wire));
+        } else {
+            self.agent_turns.push(AgentTurn::user(trimmed));
+        }
+        self.agent_last_spec_id = self.spec.id.clone();
+        self.agent_last_spec_hash = cur_hash;
         self.agent_scroll = 0;
         self.launch_char_agent_turn();
     }
@@ -1520,6 +1866,8 @@ impl App {
             );
             return;
         };
+        self.maybe_compact_char_agent();
+        self.agent_pending_wire_chars = self.current_agent_wire_chars();
         let messages = self.build_char_agent_messages();
         let cancel = Arc::new(AtomicBool::new(false));
         self.agent_cancel = Some(cancel.clone());
@@ -1532,7 +1880,7 @@ impl App {
             knobs: BTreeMap::new(),
             ignore_character_system,
             temperature: 0.7,
-            max_tokens: Some(1024),
+            max_tokens: Some(4096),
             seed: None,
             tools: char_agent_all_tool_schemas(&self.tools, self.agent_workspace_tools),
         };
@@ -1719,7 +2067,67 @@ impl App {
         self.filtered_knobs_for_model(self.active_character_id(), &self.knobs)
     }
 
-    fn build_history_messages(&self, include_last_assistant: bool) -> Vec<ChatMsg> {
+    fn chat_fixed_overhead_chars(&self) -> usize {
+        // Reserve a small cushion for the server-prepended character system prompt when no exact
+        // usage count has been observed yet, plus any active workspace tool schemas.
+        let sys_cushion: usize = if self.chat_last_prompt_tokens == 0 {
+            768
+        } else {
+            0
+        };
+        let tools_chars: usize = if self.server_trunk == "base" {
+            0
+        } else {
+            self.tools
+                .active_tool_schemas()
+                .iter()
+                .map(|v| v.to_string().len())
+                .sum()
+        };
+        sys_cushion.saturating_add(tools_chars)
+    }
+
+    fn current_chat_wire_chars(&self) -> usize {
+        let start = self.chat_compacted_from.min(self.turns.len());
+        let mut total = self.chat_fixed_overhead_chars();
+        for t in &self.turns[start..] {
+            total = total.saturating_add(chat_turn_wire_chars(t));
+        }
+        total
+    }
+
+    /// Run chunked 85% -> 40% compaction on the active Chat thread's wire window (preserving full
+    /// TUI scrollback in `self.turns` while advancing `chat_compacted_from` only at clean user-turn
+    /// boundaries).
+    pub(crate) fn maybe_compact_chat(&mut self) -> bool {
+        let fixed = self.chat_fixed_overhead_chars();
+        let turns = &self.turns;
+        let next = plan_chunked_compaction(
+            turns.len(),
+            |i| match turns[i].role.as_str() {
+                "user" => "user",
+                "tool" => "tool",
+                _ => "assistant",
+            },
+            |i| chat_turn_wire_chars(&turns[i]),
+            self.chat_compacted_from,
+            fixed,
+            0,
+            self.server_max_ctx,
+            self.chat_last_prompt_tokens,
+            self.chat_last_usage_prompt_chars,
+        );
+        if let Some(new_start) = next {
+            self.chat_compacted_from = new_start;
+            self.chat_last_prompt_tokens = 0;
+            self.chat_last_usage_prompt_chars = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn build_history_messages(&self, include_last_assistant: bool) -> Vec<ChatMsg> {
         let mut out = Vec::new();
         let limit = if include_last_assistant {
             self.turns.len()
@@ -1729,7 +2137,8 @@ impl App {
                 .rposition(|t| t.role == "user")
                 .map_or(self.turns.len(), |i| i + 1)
         };
-        for t in &self.turns[..limit] {
+        let start = self.chat_compacted_from.min(limit);
+        for t in &self.turns[start..limit] {
             if t.role == "tool" {
                 out.push(ChatMsg {
                     role: "tool".into(),
@@ -1873,7 +2282,7 @@ impl App {
                     knobs: BTreeMap::new(),
                     ignore_character_system: true,
                     temperature: 0.7,
-                    max_tokens: Some(1024),
+                    max_tokens: Some(2048),
                     seed: Some(42),
                     tools: tools.clone(),
                 };
@@ -1883,7 +2292,7 @@ impl App {
                     knobs: active_knobs,
                     ignore_character_system: false,
                     temperature: 0.7,
-                    max_tokens: Some(1024),
+                    max_tokens: Some(2048),
                     seed: Some(42),
                     tools,
                 };
@@ -1909,7 +2318,7 @@ impl App {
                     knobs: snap_knobs,
                     ignore_character_system: false,
                     temperature: 0.7,
-                    max_tokens: Some(1024),
+                    max_tokens: Some(2048),
                     seed: Some(42),
                     tools: tools.clone(),
                 };
@@ -1919,7 +2328,7 @@ impl App {
                     knobs: active_knobs,
                     ignore_character_system: false,
                     temperature: 0.7,
-                    max_tokens: Some(1024),
+                    max_tokens: Some(2048),
                     seed: Some(42),
                     tools,
                 };
@@ -1940,7 +2349,7 @@ impl App {
                     knobs: a_knobs,
                     ignore_character_system: a_is_base,
                     temperature: 0.7,
-                    max_tokens: Some(1024),
+                    max_tokens: Some(2048),
                     seed: Some(42),
                     tools: tools.clone(),
                 };
@@ -1950,7 +2359,7 @@ impl App {
                     knobs: active_knobs,
                     ignore_character_system: false,
                     temperature: 0.7,
-                    max_tokens: Some(1024),
+                    max_tokens: Some(2048),
                     seed: Some(42),
                     tools,
                 };
@@ -1968,6 +2377,8 @@ impl App {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_cancel = Some(cancel.clone());
+        self.maybe_compact_chat();
+        self.chat_pending_wire_chars = self.current_chat_wire_chars();
         let messages = self.build_history_messages(true);
 
         if self.ab_split {
@@ -2045,7 +2456,7 @@ impl App {
             knobs: active_knobs,
             ignore_character_system: false,
             temperature: 0.7,
-            max_tokens: Some(1536),
+            max_tokens: Some(4096),
             seed: None,
             tools,
         };
@@ -2712,6 +3123,10 @@ impl App {
                 match lane {
                     StreamLane::Single => {
                         self.streaming_single = false;
+                        if prompt_tokens > 0 {
+                            self.chat_last_prompt_tokens = prompt_tokens;
+                            self.chat_last_usage_prompt_chars = self.chat_pending_wire_chars;
+                        }
                         if let Some(last) = self.turns.last_mut() {
                             if reasoning_tokens > 0 {
                                 last.thinking_tokens = reasoning_tokens;
@@ -2746,6 +3161,8 @@ impl App {
                                 if let Some(client) = self.client.clone() {
                                     let cancel = Arc::new(AtomicBool::new(false));
                                     self.active_cancel = Some(cancel.clone());
+                                    self.maybe_compact_chat();
+                                    self.chat_pending_wire_chars = self.current_chat_wire_chars();
                                     let msgs = self.build_history_messages(true);
                                     self.launch_single_turn(client, cancel, msgs);
                                 }
@@ -2766,6 +3183,10 @@ impl App {
                         }
                     }
                     StreamLane::SplitB => {
+                        if prompt_tokens > 0 {
+                            self.chat_last_prompt_tokens = prompt_tokens;
+                            self.chat_last_usage_prompt_chars = self.chat_pending_wire_chars;
+                        }
                         if let Some(sp) = &mut self.split {
                             sp.b.streaming = false;
                             sp.b.done = true;
@@ -2776,6 +3197,10 @@ impl App {
                     }
                     StreamLane::CharAgent => {
                         self.agent_streaming = false;
+                        if prompt_tokens > 0 {
+                            self.agent_last_prompt_tokens = prompt_tokens;
+                            self.agent_last_usage_prompt_chars = self.agent_pending_wire_chars;
+                        }
                         if let Some(last) = self.agent_turns.last_mut() {
                             if reasoning_tokens > 0 {
                                 last.thinking_tokens = reasoning_tokens;
@@ -2833,6 +3258,8 @@ impl App {
                                             // without clobbering the previous character's saved history.
                                             self.agent_history_char_id = self.spec.id.clone();
                                         }
+                                        self.agent_last_spec_id = self.spec.id.clone();
+                                        self.agent_last_spec_hash = spec_fingerprint(&self.spec);
                                         self.clamp_char_cursors();
                                     }
                                     if outcome.mutated_pad_defaults {

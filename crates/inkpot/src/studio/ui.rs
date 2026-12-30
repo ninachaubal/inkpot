@@ -532,6 +532,13 @@ fn render_live_chat_pane(f: &mut Frame, area: Rect, app: &mut App) {
             if idx > 0 {
                 lines.push(Line::from(""));
             }
+            if app.chat_compacted_from > 0 && idx == app.chat_compacted_from {
+                lines.push(Line::from(Span::styled(
+                    "── earlier turns compacted from context ──",
+                    theme::faint(),
+                )));
+                lines.push(Line::from(""));
+            }
             if turn.role == "user" {
                 lines.push(Line::from(Span::styled(turn.speaker.clone(), theme::muted())));
                 lines.push(Line::from(""));
@@ -2693,6 +2700,17 @@ fn render_character_agent(f: &mut Frame, area: Rect, app: &mut App, compact_top:
         let mut need_gap = false;
         let mut prev_was_tool = false;
         for (idx, turn) in app.agent_turns.iter().enumerate() {
+            if app.agent_compacted_from > 0 && idx == app.agent_compacted_from {
+                if need_gap {
+                    lines.push(Line::from(""));
+                }
+                lines.push(Line::from(Span::styled(
+                    "── earlier turns compacted from context ──",
+                    theme::faint(),
+                )));
+                need_gap = true;
+                prev_was_tool = false;
+            }
             if turn.role == "user" {
                 if need_gap {
                     lines.push(Line::from(""));

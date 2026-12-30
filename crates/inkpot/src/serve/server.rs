@@ -44,7 +44,7 @@ use crate::routes::{RouteMap, Routes};
 use crate::safetensors::SafeTensors;
 
 const USAGE: &str = "\
-usage: inkpot serve <model.safetensors> [--ckpt <dir>] [--port 18431] [--max-ctx 8192] [--chunk 512] [--kv half] [--pack <f>]
+usage: inkpot serve <model.safetensors> [--ckpt <dir>] [--port 18431] [--max-ctx <auto>] [--chunk 512] [--kv half] [--pack <f>]
                     [--model-id inkling-2-mini] [--no-reuse] [--exact-resume] [--idle-release <s>] [--max-lifetime <s>]
                     [--pidfile <f>] [--record <dir>] [--abort-under 15] [--start-min 50] [--no-pack] [--sampler f32|exact]
                     [--slots 1] [--batch <slots>] [--mix-chunk 256] [--prefill-share 0.5] [--one-row-steps]
@@ -54,7 +54,8 @@ usage: inkpot serve <model.safetensors> [--ckpt <dir>] [--port 18431] [--max-ctx
   POST /v1/chat/completions, GET /v1/models, GET /health, POST /v1/characters/reload.
   --ckpt: the directory with tokenizer.json, config.json, and (for Instruct) chat_template.jinja (default: the model's).
   --trunk auto|instruct|base: model trunk mode (default auto: instruct if chat_template.jinja exists, base otherwise).
-  --max-ctx: positions the session holds (prompt + generated). --chunk: positions a batched prefill chunk takes
+  --max-ctx: positions the session holds (prompt + generated; default auto-scales with physical RAM:
+  16384 on <20 GiB, 32768 on >=20 GiB, 65536 on >=28 GiB, 131072 on >=48 GiB, fallback 8192). --chunk: positions a batched prefill chunk takes
   (default 512; its arena is about 0.58 MB a position). --kv half|f32: what the KV cache stores (half: half the
   bytes, default; f32: full precision). --no-reuse: every request starts cold. --exact-resume: resume only
   from the checkpoint (never extend the live state), so a resumed request computes exactly what a
@@ -154,7 +155,7 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         ckpt: f.take("ckpt").map(PathBuf::from).unwrap_or_else(|| model.parent().unwrap_or(std::path::Path::new(".")).to_path_buf()),
         model,
         port: f.num("port")?.unwrap_or(18431),
-        max_ctx: f.num("max-ctx")?.unwrap_or(8192),
+        max_ctx: f.num("max-ctx")?.unwrap_or_else(crate::sys::default_metal_max_ctx),
         chunk: f.num("chunk")?.unwrap_or(512),
         kv: KvFormat::parse(f.take("kv").as_deref().unwrap_or("half"))?,
         pack: f.take("pack").map(PathBuf::from),

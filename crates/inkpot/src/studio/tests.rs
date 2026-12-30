@@ -2538,10 +2538,11 @@ fn economy_pills_bracket_active_preset_and_ab_uses_1024_tokens() {
     let s_back = render_text(&mut app);
     assert!(s_back.contains("lush  [crisp]  terse"), "{s_back}");
 
-    // A/B requests use max_tokens = Some(1024)
+    // A/B requests use max_tokens = Some(2048)
     let ((_, _, req_a), (_, _, req_b)) = app.build_ab_requests(vec![]);
-    assert_eq!(req_a.max_tokens, Some(1024));
-    assert_eq!(req_b.max_tokens, Some(1024));
+    assert_eq!(req_a.max_tokens, Some(2048));
+    assert_eq!(req_b.max_tokens, Some(2048));
+    assert_eq!(super::char_agent::MAX_AGENT_TOOL_ROUNDS, 10);
 }
 
 #[test]
@@ -2844,4 +2845,385 @@ fn inkblot_new_character_sequential_synth_and_one_click_chat_jump() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inkblot_system_prompt_is_pinned_and_context_header_is_append_only() {
+    let mut app = App::demo_character_sheet();
+    app.agent_turns.clear();
+    app.agent_last_spec_id.clear();
+    app.agent_last_spec_hash = 0;
+
+    // Turn 1: sends clean display text to TUI, prepends 1-line active-character header on the wire.
+    app.send_char_agent_message("Check Vex's dials and add a sharper gold anchor.".into());
+    assert_eq!(
+        app.agent_turns[0].content,
+        "Check Vex's dials and add a sharper gold anchor."
+    );
+    let msgs_r1 = app.build_char_agent_messages();
+    assert_eq!(msgs_r1[0].role, "system");
+    assert!(
+        !msgs_r1[0].content.contains("Vex Calder"),
+        "system prompt must never embed active character spec"
+    );
+    assert!(
+        msgs_r1[1].content.starts_with(
+            "[Active workbench character: \"Vex Calder\" (id=orbital_salvage_engineer, trunk=instruct) — call get_character_spec to read its current spec before editing.]\n"
+        ),
+        "turn 1 wire content: {}",
+        msgs_r1[1].content
+    );
+    assert!(msgs_r1[1].content.ends_with("Check Vex's dials and add a sharper gold anchor."));
+
+    // Simulate a tool mutation inside round 1 (system prompt + turn 1 wire content MUST stay byte-identical!).
+    let mut tool_asst = super::char_agent::AgentTurn::assistant("inkblot");
+    tool_asst.tool_calls.push(super::client::ToolCallRecord {
+        id: "call_1".into(),
+        name: "set_dials".into(),
+        arguments: r#"{"dials":{"pushback":1.3}}"#.into(),
+    });
+    app.agent_turns.push(tool_asst);
+    let out = super::char_agent::execute_char_tool(
+        &mut app.spec,
+        &[],
+        "set_dials",
+        r#"{"dials":{"pushback":1.3}}"#,
+    );
+    app.agent_last_spec_id = app.spec.id.clone();
+    app.agent_last_spec_hash = super::app::spec_fingerprint(&app.spec);
+    app.agent_turns.push(super::char_agent::AgentTurn::tool(
+        "set_dials",
+        "call_1",
+        out.json_result,
+        out.badge,
+        out.mutated_spec,
+        out.is_error,
+    ));
+    let msgs_r2 = app.build_char_agent_messages();
+    assert_eq!(msgs_r2[0].content, msgs_r1[0].content, "system prompt must stay byte-identical across tool rounds");
+    assert_eq!(msgs_r2[1].content, msgs_r1[1].content, "turn 1 must stay byte-identical across tool rounds");
+
+    // Finish round 2 with an assistant reply.
+    let mut reply = super::char_agent::AgentTurn::assistant("inkblot");
+    reply.content = "Done, dialed pushback to +1.3.".into();
+    app.agent_turns.push(reply);
+
+    // Turn 2 with NO UI edits: no redundant context header, prefix 100% unchanged!
+    app.send_char_agent_message("Now synthesize.".into());
+    let msgs_t2 = app.build_char_agent_messages();
+    assert_eq!(msgs_t2[0].content, msgs_r1[0].content);
+    assert_eq!(msgs_t2[1].content, msgs_r1[1].content);
+    let t2_user = msgs_t2.last().unwrap();
+    assert_eq!(t2_user.role, "user");
+    assert_eq!(t2_user.content, "Now synthesize.");
+
+    // Now simulate a UI dial edit by the user before Turn 3 -> Turn 3 gets the 1-line header ONLY!
+    app.spec.set_dial("warmth", 1.1);
+    app.send_char_agent_message("I nudged warmth in the UI, take a look.".into());
+    let msgs_t3 = app.build_char_agent_messages();
+    assert_eq!(msgs_t3[0].content, msgs_r1[0].content, "system prompt stays pinned after UI edit");
+    assert_eq!(msgs_t3[1].content, msgs_r1[1].content, "earlier turns stay immutable after UI edit");
+    assert_eq!(msgs_t3[msgs_t2.len() - 1].content, "Now synthesize.");
+    let t3_user = msgs_t3.last().unwrap();
+    assert!(
+        t3_user.content.starts_with("[Active workbench character: \"Vex Calder\" (id=orbital_salvage_engineer, trunk=instruct)"),
+        "turn 3 after UI edit must carry 1-line orientation header: {}",
+        t3_user.content
+    );
+    assert_eq!(
+        app.agent_turns.last().unwrap().content,
+        "I nudged warmth in the UI, take a look.",
+        "TUI bubble must stay clean without the wire header"
+    );
+}
+
+#[test]
+fn chunked_compaction_inkblot_is_append_only_below_85_and_drops_clean_chunk_to_40() {
+    let mut app = App::demo_character_sheet();
+    app.agent_turns.clear();
+    app.agent_compacted_from = 0;
+    app.agent_last_spec_id.clear();
+    app.agent_last_spec_hash = 0;
+    // Use a 16k context window: threshold = 85% (13,600), target = 40% (6,400).
+    // Fixed Inkblot system + 12 tool schemas is ~3,000-3,500 conservative tokens (chars/3).
+    let max_ctx = 16_384;
+    app.set_server_max_ctx(max_ctx);
+
+    let big_body = |tag: &str| format!("{tag}: {}", "sculpting craft detail ".repeat(85));
+    // Push 3 tool-bearing turn groups while staying well under 85% (~600-800 tokens/group).
+    let mut prev_wire: Vec<String> = Vec::new();
+    for g in 0..3 {
+        app.agent_turns
+            .push(super::char_agent::AgentTurn::user(big_body(&format!("u{g}"))));
+        let mut asst_tc = super::char_agent::AgentTurn::assistant("inkblot");
+        asst_tc.tool_calls.push(super::client::ToolCallRecord {
+            id: format!("call_{g}"),
+            name: "set_world".into(),
+            arguments: r#"{"era":"1924 North Sea","fourth_wall":"strict"}"#.into(),
+        });
+        app.agent_turns.push(asst_tc);
+        app.agent_turns.push(super::char_agent::AgentTurn::tool(
+            "set_world",
+            format!("call_{g}"),
+            r#"{"status":"ok","updated":["era","fourth_wall"]}"#,
+            "set_world(1924 North Sea)",
+            true,
+            false,
+        ));
+        let mut asst_done = super::char_agent::AgentTurn::assistant("inkblot");
+        asst_done.content = big_body(&format!("a{g}"));
+        app.agent_turns.push(asst_done);
+
+        assert!(
+            !app.maybe_compact_char_agent(),
+            "must NOT compact below 85% on turn group {g}"
+        );
+        assert_eq!(app.agent_compacted_from, 0);
+        let wire: Vec<String> = app
+            .build_char_agent_messages()
+            .into_iter()
+            .map(|m| format!("{}:{}:{}", m.role, m.content, m.tool_calls.len()))
+            .collect();
+        if !prev_wire.is_empty() {
+            assert_eq!(
+                &wire[..prev_wire.len()],
+                prev_wire.as_slice(),
+                "wire messages MUST be a 100% byte-identical append-only prefix below 85%"
+            );
+        }
+        prev_wire = wire;
+    }
+
+    // Now push more tool-bearing turn groups until we cross the 85% threshold and trigger ONE chunked compaction.
+    let mut compacted = false;
+    for g in 3..25 {
+        app.agent_turns
+            .push(super::char_agent::AgentTurn::user(big_body(&format!("u{g}"))));
+        let mut asst_tc = super::char_agent::AgentTurn::assistant("inkblot");
+        asst_tc.tool_calls.push(super::client::ToolCallRecord {
+            id: format!("call_{g}"),
+            name: "set_dials".into(),
+            arguments: r#"{"dials":{"warmth":0.4}}"#.into(),
+        });
+        app.agent_turns.push(asst_tc);
+        app.agent_turns.push(super::char_agent::AgentTurn::tool(
+            "set_dials",
+            format!("call_{g}"),
+            r#"{"status":"ok","updated":["warmth"],"count":1}"#,
+            "set_dials(warmth=+0.4)",
+            true,
+            false,
+        ));
+        let mut asst_done = super::char_agent::AgentTurn::assistant("inkblot");
+        asst_done.content = big_body(&format!("a{g}"));
+        app.agent_turns.push(asst_done);
+
+        if app.maybe_compact_char_agent() {
+            compacted = true;
+            break;
+        }
+    }
+    assert!(compacted, "should have triggered chunked compaction above 85%");
+    let total_tui_turns = app.agent_turns.len();
+    let cf = app.agent_compacted_from;
+    assert!(cf > 0 && cf < total_tui_turns);
+    assert_eq!(
+        app.agent_turns[cf].role, "user",
+        "compacted_from must land cleanly on a user turn-group boundary"
+    );
+
+    // Inspect wire messages right after compaction:
+    let wire_post = app.build_char_agent_messages();
+    assert_eq!(wire_post[0].role, "system");
+    assert_eq!(wire_post[1].role, "user");
+    assert!(
+        wire_post[1].content.starts_with(super::app::INKBLOT_COMPACT_NOTE),
+        "first kept user turn must carry synthetic compaction boundary note: {}",
+        wire_post[1].content
+    );
+    // Verify NO orphaned tool messages anywhere in the compacted wire payload!
+    for i in 1..wire_post.len() {
+        if wire_post[i].role == "tool" {
+            let has_preceding_tc = wire_post[1..i]
+                .iter()
+                .rev()
+                .find(|m| m.role != "tool")
+                .is_some_and(|m| m.role == "assistant" && !m.tool_calls.is_empty());
+            assert!(
+                has_preceding_tc,
+                "orphaned tool result at wire index {i} after compaction!"
+            );
+        }
+    }
+    // Verify estimated token size dropped down to <= ~45% of max_ctx!
+    let kept_wire_chars: usize = wire_post.iter().map(|m| m.content.len() + 24).sum::<usize>()
+        + super::char_agent::char_agent_all_tool_schemas(&app.tools, app.agent_workspace_tools)
+            .iter()
+            .map(|v| v.to_string().len())
+            .sum::<usize>();
+    let kept_est_tokens = super::app::estimate_tokens_from_chars(kept_wire_chars);
+    assert!(
+        kept_est_tokens <= (max_ctx * 45) / 100,
+        "post-compaction estimate {kept_est_tokens} must be <= 45% of {max_ctx} ({})",
+        (max_ctx * 45) / 100
+    );
+
+    // Verify full TUI scrollback is preserved untouched!
+    assert_eq!(app.agent_turns.len(), total_tui_turns);
+    assert!(app.agent_turns[0].content.starts_with("u0:"));
+
+    // Verify subsequent turns stay 100% append-only (no sliding cache bust after compaction!)
+    let snap_after_compact: Vec<String> = wire_post
+        .iter()
+        .map(|m| format!("{}:{}", m.role, m.content))
+        .collect();
+    app.agent_turns
+        .push(super::char_agent::AgentTurn::user("Follow-up after compaction"));
+    assert!(
+        !app.maybe_compact_char_agent(),
+        "must stay append-only immediately after chunked compaction"
+    );
+    assert_eq!(app.agent_compacted_from, cf);
+    let wire_next: Vec<String> = app
+        .build_char_agent_messages()
+        .into_iter()
+        .map(|m| format!("{}:{}", m.role, m.content))
+        .collect();
+    assert_eq!(
+        &wire_next[..snap_after_compact.len()],
+        snap_after_compact.as_slice(),
+        "subsequent turns after compaction must be byte-identical append-only prefixes"
+    );
+
+    // `/clear` resets compacted_from = 0.
+    app.send_char_agent_message("/clear".into());
+    assert_eq!(app.agent_compacted_from, 0);
+    assert!(app.agent_turns.is_empty());
+}
+
+#[test]
+fn chunked_compaction_chat_preserves_scrollback_tool_pairs_and_resets_on_clear() {
+    let mut app = App::demo_live_chat();
+    app.turns.clear();
+    app.chat_compacted_from = 0;
+    let max_ctx = 8192;
+    app.set_server_max_ctx(max_ctx);
+
+    let msg_body = |tag: &str| format!("{tag}: {}", "orbital salvage log entry ".repeat(40));
+    let push_group = |app: &mut App, g: usize| {
+        app.turns.push(super::app::ChatTurn {
+            role: "user".into(),
+            speaker: "you".into(),
+            thinking: String::new(),
+            thinking_tokens: 0,
+            content: msg_body(&format!("cu{g}")),
+            pinned: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            badge: None,
+            is_error: false,
+        });
+        app.turns.push(super::app::ChatTurn {
+            role: "assistant".into(),
+            speaker: "vex".into(),
+            thinking: String::new(),
+            thinking_tokens: 0,
+            content: String::new(),
+            pinned: None,
+            tool_calls: vec![super::client::ToolCallRecord {
+                id: format!("ct_{g}"),
+                name: "ls".into(),
+                arguments: r#"{"path":"."}"#.into(),
+            }],
+            tool_call_id: None,
+            badge: None,
+            is_error: false,
+        });
+        app.turns.push(super::app::ChatTurn {
+            role: "tool".into(),
+            speaker: "ls".into(),
+            thinking: String::new(),
+            thinking_tokens: 0,
+            content: r#"{"entries":["Cargo.toml"]}"#.into(),
+            pinned: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some(format!("ct_{g}")),
+            badge: Some("ls(.)".into()),
+            is_error: false,
+        });
+        app.turns.push(super::app::ChatTurn {
+            role: "assistant".into(),
+            speaker: "vex".into(),
+            thinking: String::new(),
+            thinking_tokens: 0,
+            content: msg_body(&format!("ca{g}")),
+            pinned: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            badge: None,
+            is_error: false,
+        });
+    };
+
+    // First 3 groups stay well below threshold -> append-only, identical prefixes.
+    let mut prev: Vec<String> = Vec::new();
+    for g in 0..3 {
+        push_group(&mut app, g);
+        assert!(!app.maybe_compact_chat());
+        assert_eq!(app.chat_compacted_from, 0);
+        let cur: Vec<String> = app
+            .build_history_messages(true)
+            .into_iter()
+            .map(|m| format!("{}:{}", m.role, m.content))
+            .collect();
+        if !prev.is_empty() {
+            assert_eq!(&cur[..prev.len()], prev.as_slice());
+        }
+        prev = cur;
+    }
+
+    // Keep adding groups until crossing threshold (8192 - 2048 = 6144 tokens) -> compact once to <= 40%.
+    let mut compacted = false;
+    for g in 3..25 {
+        push_group(&mut app, g);
+        if app.maybe_compact_chat() {
+            compacted = true;
+            break;
+        }
+    }
+    assert!(compacted, "Chat should trigger chunked compaction above threshold");
+    let cf = app.chat_compacted_from;
+    assert!(cf > 0);
+    assert_eq!(app.turns[cf].role, "user");
+    let wire = app.build_history_messages(true);
+    assert_eq!(wire[0].role, "user");
+    // Latest user prompt is preserved; TUI scrollback still has turn 0.
+    assert!(app.turns[0].content.starts_with("cu0:"));
+    let kept_chars: usize = wire.iter().map(|m| m.content.len() + 24).sum();
+    let kept_est = super::app::estimate_tokens_from_chars(kept_chars);
+    assert!(
+        kept_est <= (max_ctx * 45) / 100,
+        "Chat post-compaction {kept_est} must be <= 45% of {max_ctx}"
+    );
+
+    // Switching threads and switching back preserves chat_compacted_from!
+    let saved_turns_len = app.turns.len();
+    app.new_thread_for_active_character();
+    assert_eq!(app.chat_compacted_from, 0);
+    app.select_thread_idx(0);
+    assert_eq!(app.chat_compacted_from, cf);
+    assert_eq!(app.turns.len(), saved_turns_len);
+
+    // `/clear` resets chat_compacted_from = 0.
+    app.send_user_message("/clear".into());
+    assert_eq!(app.chat_compacted_from, 0);
+    assert!(app.turns.is_empty());
+}
+
+#[test]
+fn studio_max_ctx_default_and_explicit_override() {
+    let def = parse_args(&[]).unwrap();
+    assert_eq!(def.max_ctx, super::default_studio_max_ctx());
+    let custom = parse_args(&["--max-ctx".into(), "24576".into()]).unwrap();
+    assert_eq!(custom.max_ctx, 24_576);
 }

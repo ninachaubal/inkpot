@@ -24,7 +24,7 @@ use super::spec::{
 use super::tools::ToolRegistry;
 
 /// Maximum consecutive tool-execution rounds per user prompt in Inkblot's tool loop.
-pub const MAX_AGENT_TOOL_ROUNDS: usize = 8;
+pub const MAX_AGENT_TOOL_ROUNDS: usize = 10;
 
 /// One turn inside a character's Inkblot transcript.
 #[derive(Clone, Debug)]
@@ -35,6 +35,10 @@ pub struct AgentTurn {
     pub thinking: String,
     pub thinking_tokens: usize,
     pub content: String,
+    /// Optional wire-only message content (for example, a 1-line workbench context header
+    /// prepended on a user turn). Never displayed in the TUI bubble and never mutated after the
+    /// turn is appended, keeping the prompt prefix 100% append-only for KV-cache reuse.
+    pub wire_content: Option<String>,
     pub tool_calls: Vec<ToolCallRecord>,
     pub tool_call_id: Option<String>,
     /// Compact styled badge for tool receipts, e.g. `set_dials(warmth=+0.6, pushback=+1.1)`.
@@ -51,6 +55,23 @@ impl AgentTurn {
             thinking: String::new(),
             thinking_tokens: 0,
             content: content.into(),
+            wire_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            badge: None,
+            mutated_spec: false,
+            is_error: false,
+        }
+    }
+
+    pub fn user_with_wire(display: impl Into<String>, wire: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            speaker: "you".into(),
+            thinking: String::new(),
+            thinking_tokens: 0,
+            content: display.into(),
+            wire_content: Some(wire.into()),
             tool_calls: Vec::new(),
             tool_call_id: None,
             badge: None,
@@ -66,6 +87,7 @@ impl AgentTurn {
             thinking: String::new(),
             thinking_tokens: 0,
             content: String::new(),
+            wire_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             badge: None,
@@ -88,6 +110,7 @@ impl AgentTurn {
             thinking: String::new(),
             thinking_tokens: 0,
             content: json_result.into(),
+            wire_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             badge: Some(badge.into()),
@@ -122,10 +145,12 @@ impl ToolExecOutcome {
     }
 }
 
-/// Build the Inkblot system prompt, embedding a fresh compact JSON snapshot of `spec`,
-/// the 8 built-in `VOICE_ARCHETYPES`, and all 11 canonical dials.
-pub fn build_char_agent_system_prompt(spec: &CharacterSpec) -> String {
-    let spec_json = serde_json::to_string(spec).unwrap_or_else(|_| "{}".into());
+/// Build the 100% static Inkblot system prompt containing the persona rules, spec-as-file tool
+/// workflow, the 8 built-in `VOICE_ARCHETYPES`, and all 11 canonical dials.
+///
+/// Intentionally takes NO `CharacterSpec`: keeping the system prompt + tool schemas byte-identical
+/// across all turns, tool rounds, and characters preserves the KV-cache prefix in `inkpot serve`.
+pub fn build_char_agent_system_prompt() -> String {
     let archetypes = VOICE_ARCHETYPES.join(", ");
     let mut dial_lines = Vec::with_capacity(CORE_DIALS.len() + AGENT_POLICY_DIALS.len());
     for (k, _title, neg, pos) in CORE_DIALS.iter().chain(AGENT_POLICY_DIALS.iter()) {
@@ -140,28 +165,27 @@ pub fn build_char_agent_system_prompt(spec: &CharacterSpec) -> String {
          - When talking to the user, speak with crisp theatrical craft wit: you delight in every kind of voice on the rack — from warm hearth-lit fairytale bakers to dry technical noir — and love fitting a role down to the stitching.\n\
          - CRITICAL — ZERO VOICE BLEED: Whenever you write `gold` dialogue anchors, `world` notes, V2 fields, or `custom_pad` examples, step completely out of Inkblot's voice and inhabit the target character's own diction, warmth, era, and cadence 100%. Never leak Inkblot's theatrical wit or snark into a gentle, earnest, solemn, or plainspoken character.\n\
          \n\
-         TOOL WORKFLOW (12 tools — apply edits directly via tools, don't just describe them):\n\
-         - Brand-new character from scratch: ALWAYS call `new_character` FIRST (wipes prior anchors, UCE pins, world, custom pad, and resets dials to 0.0). Use `set_identity` only to refine the active character (or pass `reset: true`).\n\
-         - Inspect & sculpt: use `get_character_spec` to inspect, `set_world` for era/role/fourth_wall/notes, `set_dials` for resting dials (keep well-balanced in roughly [-1.5, +1.5] unless extremes are asked for; clamped to [-2.0, +2.0]), and `set_v2_fields` for Card V2 metadata.\n\
+         SPEC-AS-FILE & TOOL WORKFLOW (12 tools — apply edits directly via tools, don't just describe them):\n\
+         - Treat the active character's `spec.json` like a file on disk (it is NOT embedded in this system prompt):\n\
+           * Brand-new character from scratch: ALWAYS call `new_character` FIRST directly (no read needed — wipes prior anchors, UCE pins, world, custom pad, and resets dials to 0.0). Use `set_identity` only to refine the active character (or pass `reset: true`).\n\
+           * Inspecting or editing an existing character (or if the user edited dials/fields in the UI): ALWAYS call `get_character_spec` FIRST to read the live `spec.json` before modifying it.\n\
+         - Sculpt fields: use `set_world` for era/role/fourth_wall/notes, `set_dials` for resting dials (keep well-balanced in roughly [-1.5, +1.5] unless extremes are asked for; clamped to [-2.0, +2.0]), and `set_v2_fields` for Card V2 metadata.\n\
          - Dialogue anchors: use `add_dialogue_anchor` (and `remove_dialogue_anchor` to prune). Write vivid, grounded, strictly in-character `gold` replies free of AI-slop clichés (\"delve\", \"tapestry\", \"it's not X, it's Y\", \"How can I assist you today?\"); add realistic clichés the character should reject as `anti_slop` anchors.\n\
          - Voice & custom XY pad (REQUIRED on every new character): use `search_uce_concepts` to find real UCE `language_structure` concepts and `set_uce_voice` to pin archetypes or `[id] description` concepts. ALWAYS call `set_custom_pad` (`enabled: true`) when creating a new character — the custom 2D XY pad is a signature character differentiator. CRITICAL — NO OVERLAP WITH PRESET PADS: the 3 preset pads already cover Warmth (`Clinical ↔ Warm`), Pushback (`Agreeable ↔ Blunt`), Economy (`Lush ↔ Crisp`), Rigor (`Riffing ↔ Verified`), Boldness (`Hedges ↔ Commits`), and Candor (`Guarded ↔ Unfiltered`). Never create custom axes that duplicate those (no Warm/Cold, Polite/Blunt, Verbose/Terse, Guarded/Open, or Careful/Bold). Instead invent two vivid, world- or role-specific tensions unique to THIS character for `x_label` and `y_label` (e.g. `'Apothecary ↔ Courtier'`, `'Hearth Magic ↔ Old-Forest Dread'`, `'Stage Illusion ↔ Backstage Weariness'`) with 2–3 grounded, in-voice contrastive examples in each of `x_positives`, `x_negatives`, `y_positives`, and `y_negatives`.\n\
          - Finish live: call `synthesize_character` once identity, world, dials, anchors, and the custom XY pad are ready (or whenever asked) to compile and hot-reload the live cartridge, then give the user a crisp backstage summary of what you fitted (including the custom XY pad axes).\n\
          \n\
          BUILT-IN VOICE ARCHETYPES (8): {archetypes}\n\
-         CANONICAL DIALS (11, range [-2.0, +2.0]): {dials_summary}\n\
-         CURRENT CHARACTER SPEC (LIVE SNAPSHOT):\n\
-         {spec_json}"
+         CANONICAL DIALS (11, range [-2.0, +2.0]): {dials_summary}"
     )
 }
 
-/// Build Inkblot's system prompt, appending jailed workspace file-tool instructions
+/// Build Inkblot's 100% static system prompt, appending jailed workspace file-tool instructions
 /// ONLY when `--agent-workspace-tools` is enabled.
 pub fn build_char_agent_system_prompt_with_workspace(
-    spec: &CharacterSpec,
     workspace: &Path,
     allow_workspace_tools: bool,
 ) -> String {
-    let base = build_char_agent_system_prompt(spec);
+    let base = build_char_agent_system_prompt();
     if allow_workspace_tools {
         format!(
             "{base}\n\
@@ -645,7 +669,7 @@ fn exec_set_world(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome {
         json_result: json!({
             "status": "ok",
             "updated": updated,
-            "world": spec.world,
+            "fourth_wall": spec.world.fourth_wall,
         })
         .to_string(),
         badge,
@@ -664,7 +688,8 @@ fn exec_set_dials(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome {
         return ToolExecOutcome::err("set_dials", "'dials' object cannot be empty");
     }
 
-    let mut applied = Map::new();
+    let mut updated_axes = Vec::new();
+    let mut clamped = Map::new();
     let mut unknown = Vec::new();
     let mut badge_parts = Vec::new();
     let mut mutated_pad = false;
@@ -691,11 +716,14 @@ fn exec_set_dials(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome {
         if KNOB_KEYS.contains(&axis.as_str()) {
             mutated_pad = true;
         }
-        applied.insert(axis.clone(), json!(stored));
+        updated_axes.push(axis.clone());
+        if (num as f32 - stored).abs() > 0.051 {
+            clamped.insert(axis.clone(), json!(stored));
+        }
         badge_parts.push(format!("{axis}={stored:+.1}"));
     }
 
-    if applied.is_empty() {
+    if updated_axes.is_empty() {
         return ToolExecOutcome {
             json_result: json!({
                 "error": "no canonical dial axes provided",
@@ -722,8 +750,12 @@ fn exec_set_dials(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome {
     };
     let mut res = json!({
         "status": "ok",
-        "applied": applied,
+        "updated": updated_axes,
+        "count": updated_axes.len(),
     });
+    if !clamped.is_empty() {
+        res["clamped"] = Value::Object(clamped);
+    }
     if !unknown.is_empty() {
         res["unknown_axes"] = json!(unknown);
     }
@@ -923,7 +955,7 @@ fn exec_set_uce_voice(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome
         json_result: json!({
             "status": "ok",
             "mode": mode,
-            "uce_pins": spec.uce_pins,
+            "pin_count": n,
         })
         .to_string(),
         badge: format!("set_uce_voice({n} pin{})", if n == 1 { "" } else { "s" }),
@@ -984,8 +1016,16 @@ fn exec_set_custom_pad(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcom
     ToolExecOutcome {
         json_result: json!({
             "status": "ok",
+            "enabled": spec.custom_pad.enabled,
             "updated": updated,
-            "custom_pad": spec.custom_pad,
+            "x_label": spec.custom_pad.x_label,
+            "y_label": spec.custom_pad.y_label,
+            "example_counts": {
+                "x_pos": spec.custom_pad.x_positives.len(),
+                "x_neg": spec.custom_pad.x_negatives.len(),
+                "y_pos": spec.custom_pad.y_positives.len(),
+                "y_neg": spec.custom_pad.y_negatives.len(),
+            },
         })
         .to_string(),
         badge: format!("set_custom_pad({state})"),
@@ -1040,7 +1080,7 @@ fn exec_set_v2_fields(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome
         json_result: json!({
             "status": "ok",
             "updated": updated,
-            "v2_extra": spec.v2_extra,
+            "count": updated.len(),
         })
         .to_string(),
         badge,
@@ -1086,26 +1126,103 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_embeds_live_spec_archetypes_and_dials() {
-        let spec = CharacterSpec::demo_orbital_salvage_engineer();
-        let prompt = build_char_agent_system_prompt(&spec);
-        assert!(prompt.contains("You are Inkblot"));
-        assert!(prompt.contains("dramaturge"));
-        assert!(prompt.contains("wardrobe-keeper"));
-        assert!(prompt.contains("ZERO VOICE BLEED"));
-        assert!(prompt.contains("Vex Calder"));
-        assert!(prompt.contains("orbital_salvage_engineer"));
+    fn system_prompt_is_static_with_spec_as_file_archetypes_and_dials() {
+        let prompt_a = build_char_agent_system_prompt();
+        let prompt_b = build_char_agent_system_prompt();
+        assert_eq!(prompt_a, prompt_b, "system prompt must be 100% deterministic and static");
+        assert!(prompt_a.contains("You are Inkblot"));
+        assert!(prompt_a.contains("dramaturge"));
+        assert!(prompt_a.contains("wardrobe-keeper"));
+        assert!(prompt_a.contains("ZERO VOICE BLEED"));
+        assert!(
+            !prompt_a.contains("CURRENT CHARACTER SPEC"),
+            "system prompt must not embed live spec JSON"
+        );
+        assert!(prompt_a.contains("get_character_spec"));
+        assert!(prompt_a.contains("new_character"));
         for arch in VOICE_ARCHETYPES {
-            assert!(prompt.contains(arch), "missing archetype {arch}");
+            assert!(prompt_a.contains(arch), "missing archetype {arch}");
         }
         for axis in ALL_BASIS_AXES {
-            assert!(prompt.contains(axis), "missing axis {axis}");
+            assert!(prompt_a.contains(axis), "missing axis {axis}");
         }
-        assert!(prompt.contains("[-1.5, +1.5]"));
-        assert!(prompt.contains("synthesize_character"));
-        assert!(prompt.contains("REQUIRED on every new character"));
-        assert!(prompt.contains("ALWAYS call `set_custom_pad`"));
-        assert!(prompt.contains("NO OVERLAP WITH PRESET PADS"));
+        assert!(prompt_a.contains("[-1.5, +1.5]"));
+        assert!(prompt_a.contains("synthesize_character"));
+        assert!(prompt_a.contains("REQUIRED on every new character"));
+        assert!(prompt_a.contains("ALWAYS call `set_custom_pad`"));
+        assert!(prompt_a.contains("NO OVERLAP WITH PRESET PADS"));
+    }
+
+    #[test]
+    fn mutation_tools_return_compact_receipts_without_echoing_large_blobs() {
+        let mut spec = CharacterSpec::default();
+        let long_notes = "A".repeat(400);
+        let r_world = execute_char_tool(
+            &mut spec,
+            &[],
+            "set_world",
+            &json!({"era":"1890 London","role":"Clockmaker","fourth_wall":"strict","notes":long_notes}).to_string(),
+        );
+        assert!(!r_world.is_error);
+        let vw: Value = serde_json::from_str(&r_world.json_result).unwrap();
+        assert_eq!(vw["status"], "ok");
+        assert!(vw.get("world").is_none(), "set_world must not echo full world object");
+        assert!(!r_world.json_result.contains(&long_notes));
+
+        let r_uce = execute_char_tool(
+            &mut spec,
+            &[],
+            "set_uce_voice",
+            r#"{"pins":["terse_technical","[58704] Formal prose from older books, letters, and chronicles"],"mode":"replace"}"#,
+        );
+        assert!(!r_uce.is_error);
+        let vu: Value = serde_json::from_str(&r_uce.json_result).unwrap();
+        assert_eq!(vu["pin_count"], 2);
+        assert!(vu.get("uce_pins").is_none(), "set_uce_voice must not echo pin descriptions");
+
+        let long_ex = "The brass escapement ticks twice before the fog bell sounds on the river.";
+        let r_pad = execute_char_tool(
+            &mut spec,
+            &[],
+            "set_custom_pad",
+            &json!({
+                "enabled": true,
+                "x_label": "Craft ↔ Mystery",
+                "x_positives": [long_ex, long_ex],
+                "x_negatives": [long_ex, long_ex],
+                "y_label": "Workshop ↔ Street",
+                "y_positives": [long_ex],
+                "y_negatives": [long_ex],
+            })
+            .to_string(),
+        );
+        assert!(!r_pad.is_error);
+        let vp: Value = serde_json::from_str(&r_pad.json_result).unwrap();
+        assert_eq!(vp["status"], "ok");
+        assert_eq!(vp["enabled"], true);
+        assert_eq!(vp["example_counts"]["x_pos"], 2);
+        assert!(vp.get("custom_pad").is_none(), "set_custom_pad must not echo full custom_pad");
+        assert!(!r_pad.json_result.contains(long_ex));
+
+        let long_v2 = "Detailed personality and scenario lore ".repeat(15);
+        let r_v2 = execute_char_tool(
+            &mut spec,
+            &[],
+            "set_v2_fields",
+            &json!({"personality": long_v2, "scenario": long_v2}).to_string(),
+        );
+        assert!(!r_v2.is_error);
+        let vv2: Value = serde_json::from_str(&r_v2.json_result).unwrap();
+        assert_eq!(vv2["count"], 2);
+        assert!(vv2.get("v2_extra").is_none(), "set_v2_fields must not echo full v2_extra");
+        assert!(!r_v2.json_result.contains("Detailed personality"));
+
+        // Explicit read tool MUST still return the full CharacterSpec!
+        let r_get = execute_char_tool(&mut spec, &[], "get_character_spec", "{}");
+        assert!(!r_get.is_error);
+        let vg: Value = serde_json::from_str(&r_get.json_result).unwrap();
+        assert_eq!(vg["spec"]["world"]["notes"], long_notes);
+        assert_eq!(vg["spec"]["custom_pad"]["x_positives"][0], long_ex);
     }
 
     #[test]
