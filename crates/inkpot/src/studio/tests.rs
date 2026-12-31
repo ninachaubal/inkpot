@@ -3227,3 +3227,304 @@ fn studio_max_ctx_default_and_explicit_override() {
     let custom = parse_args(&["--max-ctx".into(), "24576".into()]).unwrap();
     assert_eq!(custom.max_ctx, 24_576);
 }
+
+fn write_test_char_dir(chars_dir: &std::path::Path, id: &str, name: &str) {
+    let d = chars_dir.join(id);
+    std::fs::create_dir_all(&d).unwrap();
+    let mut sp = CharacterSpec::default();
+    sp.id = id.into();
+    sp.name = name.into();
+    sp.description = format!("Description for {name}");
+    sp.save(&d.join("spec.json")).unwrap();
+    let manifest = json!({
+        "id": id,
+        "name": name,
+        "description": sp.description,
+        "scale": 1.0,
+    });
+    std::fs::write(d.join("character.json"), manifest.to_string()).unwrap();
+    std::fs::write(d.join("notes.txt"), format!("sentinel-{id}")).unwrap();
+}
+
+#[test]
+fn id_change_rename_replaces_folder_updates_json_and_migrates_threads() {
+    let dir = tmp_dir("id-change-rename");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "maren", "Captain Maren");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    assert_eq!(app.loaded_char_id.as_deref(), Some("maren"));
+    assert_eq!(app.spec.id, "maren");
+
+    // Put a live chat turn and an Inkblot turn under "maren".
+    app.turns.push(super::app::ChatTurn {
+        role: "user".into(),
+        speaker: "you".into(),
+        thinking: String::new(),
+        thinking_tokens: 0,
+        content: "Keep this thread across rename".into(),
+        pinned: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        badge: None,
+        is_error: false,
+    });
+    app.agent_turns
+        .push(super::char_agent::AgentTurn::user("Refine Maren's tone"));
+
+    // Trigger manual EditTarget::Id via Character left pane.
+    app.switch_flow(TopFlow::Character);
+    app.activate_left_item(super::app::LeftItem::Id);
+    assert!(matches!(app.modal, Some(Modal::Prompt(_))));
+    if let Some(Modal::Prompt(ref mut pr)) = app.modal {
+        pr.input = "harbor_pilot".into();
+        pr.cursor = pr.input.len();
+    }
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    // Must open IdChange modal instead of silently mutating spec.id.
+    match &app.modal {
+        Some(Modal::IdChange(idc)) => {
+            assert_eq!(idc.old_id, "maren");
+            assert_eq!(idc.new_id, "harbor_pilot");
+            assert!(!idc.target_exists);
+            assert!(!idc.from_synth);
+        }
+        other => panic!("expected Modal::IdChange, got {other:?}"),
+    }
+    assert_eq!(app.spec.id, "maren", "spec.id must not mutate before confirm");
+
+    // Render modal and confirm clean UI text + clickable hit rects.
+    let buf = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+    let mut screen = String::new();
+    for y in 0..DUMP_ROWS {
+        for x in 0..DUMP_COLS {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("Character ID changed: maren → harbor_pilot"), "{screen}");
+    assert!(screen.contains("[r] Rename (replace old)"), "{screen}");
+    assert!(screen.contains("[c] Save as copy"), "{screen}");
+    assert!(
+        app.hits
+            .modal_hits
+            .iter()
+            .any(|(_, a)| matches!(a, super::app::ModalAction::IdChangeRename))
+    );
+
+    // Press 'r' to Rename.
+    app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+
+    // Old folder gone, new folder present with preserved files and updated spec.json / character.json id.
+    assert!(!chars_dir.join("maren").exists(), "old folder must not remain");
+    assert!(chars_dir.join("harbor_pilot").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(chars_dir.join("harbor_pilot/notes.txt")).unwrap(),
+        "sentinel-maren"
+    );
+    let sp = CharacterSpec::load(&chars_dir.join("harbor_pilot/spec.json")).unwrap();
+    assert_eq!(sp.id, "harbor_pilot");
+    let cj: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(chars_dir.join("harbor_pilot/character.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cj["id"], "harbor_pilot");
+
+    // App state & threads migrated cleanly.
+    assert_eq!(app.spec.id, "harbor_pilot");
+    assert_eq!(app.loaded_char_id.as_deref(), Some("harbor_pilot"));
+    assert_eq!(app.active_character_id(), "harbor_pilot");
+    assert_eq!(app.active_thread_char_id, "harbor_pilot");
+    assert!(app.char_threads.contains_key("harbor_pilot"));
+    assert!(!app.char_threads.contains_key("maren"));
+    assert_eq!(app.turns.len(), 1);
+    assert_eq!(app.turns[0].content, "Keep this thread across rename");
+    assert_eq!(app.agent_history_char_id, "harbor_pilot");
+    assert_eq!(
+        app.status_msg.as_deref(),
+        Some("Renamed 'maren' → 'harbor_pilot'")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn id_change_save_as_copy_keeps_old_folder_and_marks_dirty() {
+    let dir = tmp_dir("id-change-copy");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "maren", "Captain Maren");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    app.activate_left_item(super::app::LeftItem::Id);
+    if let Some(Modal::Prompt(ref mut pr)) = app.modal {
+        pr.input = "maren_alt".into();
+        pr.cursor = pr.input.len();
+    }
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::IdChange(_))));
+
+    app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    assert!(chars_dir.join("maren").is_dir(), "original folder must remain untouched");
+    assert!(!chars_dir.join("maren_alt").exists(), "copy dir not written until synthesize");
+    assert_eq!(app.spec.id, "maren_alt");
+    assert_eq!(app.loaded_char_id, None);
+    assert!(app.dirty);
+    assert_eq!(
+        app.status_msg.as_deref(),
+        Some("Saved as copy 'maren_alt' — press [s] to synthesize")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn id_change_cancel_reverts_id_and_leaves_disk_untouched() {
+    let dir = tmp_dir("id-change-cancel");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "maren", "Captain Maren");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    app.activate_left_item(super::app::LeftItem::Id);
+    if let Some(Modal::Prompt(ref mut pr)) = app.modal {
+        pr.input = "other_slug".into();
+        pr.cursor = pr.input.len();
+    }
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::IdChange(_))));
+
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    assert_eq!(app.spec.id, "maren");
+    assert_eq!(app.loaded_char_id.as_deref(), Some("maren"));
+    assert!(chars_dir.join("maren").is_dir());
+    assert!(!chars_dir.join("other_slug").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn id_change_collision_surfaces_warning_and_overwrites_on_rename() {
+    let dir = tmp_dir("id-change-collision");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "alpha", "Alpha");
+    write_test_char_dir(&chars_dir, "beta", "Beta");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    let alpha_idx = app.models.iter().position(|m| m.id == "alpha").unwrap();
+    app.select_character_idx(alpha_idx);
+    assert_eq!(app.loaded_char_id.as_deref(), Some("alpha"));
+
+    app.activate_left_item(super::app::LeftItem::Id);
+    if let Some(Modal::Prompt(ref mut pr)) = app.modal {
+        pr.input = "beta".into();
+        pr.cursor = pr.input.len();
+    }
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    match &app.modal {
+        Some(Modal::IdChange(idc)) => {
+            assert_eq!(idc.old_id, "alpha");
+            assert_eq!(idc.new_id, "beta");
+            assert!(idc.target_exists, "must detect existing 'beta' directory");
+        }
+        other => panic!("expected Modal::IdChange with collision, got {other:?}"),
+    }
+
+    let buf = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+    let mut screen = String::new();
+    for y in 0..DUMP_ROWS {
+        for x in 0..DUMP_COLS {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("⚠ 'beta' already exists on disk and will be overwritten"),
+        "{screen}"
+    );
+
+    app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(!chars_dir.join("alpha").exists());
+    assert!(chars_dir.join("beta").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(chars_dir.join("beta/notes.txt")).unwrap(),
+        "sentinel-alpha",
+        "renamed folder must replace the colliding target"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn id_change_synth_guard_catches_set_identity_but_not_new_character() {
+    let dir = tmp_dir("id-change-synth-guard");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "vex", "Vex Calder");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    assert_eq!(app.loaded_char_id.as_deref(), Some("vex"));
+
+    // Simulate Inkblot `set_identity` mutating spec.id on a loaded character.
+    let outcome = super::char_agent::execute_char_tool(
+        &mut app.spec,
+        &[],
+        "set_identity",
+        r#"{"id":"captain_vex","name":"Captain Vex"}"#,
+    );
+    assert!(outcome.mutated_spec && !outcome.is_error);
+    assert_eq!(app.spec.id, "captain_vex");
+    assert_eq!(app.loaded_char_id.as_deref(), Some("vex"));
+
+    // Pressing Synthesize must intercept with IdChange modal (from_synth = true).
+    app.start_synthesize();
+    assert!(!app.synthesizing);
+    match &app.modal {
+        Some(Modal::IdChange(idc)) => {
+            assert_eq!(idc.old_id, "vex");
+            assert_eq!(idc.new_id, "captain_vex");
+            assert!(idc.from_synth);
+        }
+        other => panic!("expected Modal::IdChange on synth after set_identity, got {other:?}"),
+    }
+
+    // Confirming Rename renames on disk AND proceeds with synthesis!
+    app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(app.synthesizing);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && app.synthesizing {
+        app.poll_bg();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.synthesizing);
+    assert!(!chars_dir.join("vex").exists());
+    assert!(chars_dir.join("captain_vex/spec.json").is_file());
+    assert_eq!(app.loaded_char_id.as_deref(), Some("captain_vex"));
+
+    // Creating a New Character via modal clears loaded_char_id so Synthesize does NOT prompt.
+    app.open_new_character_modal();
+    if let Some(Modal::Prompt(ref mut pr)) = app.modal {
+        pr.input = "Brand New Folk".into();
+        pr.cursor = pr.input.len();
+    }
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.spec.id, "brand_new_folk");
+    assert_eq!(app.loaded_char_id, None);
+
+    app.start_synthesize();
+    assert!(app.modal.is_none(), "new_character draft must NOT trigger IdChange modal");
+    assert!(app.synthesizing);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && app.synthesizing {
+        app.poll_bg();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.synthesizing);
+    assert!(chars_dir.join("brand_new_folk/spec.json").is_file());
+    assert!(chars_dir.join("captain_vex/spec.json").is_file());
+    assert_eq!(app.loaded_char_id.as_deref(), Some("brand_new_folk"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

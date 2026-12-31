@@ -14,8 +14,8 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 use super::app::{
     AbMode, App, CharPane, CharSwitcherModal, CharSwitcherRow, ChatFocus, ExportFmt, ExportModal,
-    LayoutHits, LeftItem, Modal, ModalAction, PromptModal, RightItem, ToolsModal, TopFlow,
-    UcePickerModal, UcePickerRow, is_pad_overdrive,
+    IdChangeModal, LayoutHits, LeftItem, Modal, ModalAction, PromptModal, RightItem, ToolsModal,
+    TopFlow, UcePickerModal, UcePickerRow, is_pad_overdrive,
 };
 use super::spec::{AGENT_POLICY_DIALS, CORE_DIALS, PadTab};
 use super::theme;
@@ -57,6 +57,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             Modal::CharSwitcher(cs) => render_char_switcher_modal(f, area, app, &cs),
             Modal::UcePicker(up) => render_uce_picker_modal(f, area, app, &up),
             Modal::Tools(tm) => render_tools_modal(f, area, app, &tm),
+            Modal::IdChange(idc) => render_id_change_modal(f, area, app, &idc),
         }
     }
 }
@@ -3727,6 +3728,96 @@ fn render_tools_modal(f: &mut Frame, area: Rect, app: &mut App, tm: &ToolsModal)
     ]));
 
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_id_change_modal(f: &mut Frame, area: Rect, app: &mut App, idc: &IdChangeModal) {
+    let popup_w = 72u16.min(area.width.saturating_sub(4));
+    let warn_rows: u16 = if idc.target_exists { 2 } else { 0 };
+    // Frame (2) + title (1) + change line (1) + gap (1) + warn_rows + hint (1) + gap (1) + buttons (1)
+    let popup_h = (8 + warn_rows).min(area.height.saturating_sub(2));
+    let popup = centered_rect(area, popup_w, popup_h);
+    f.render_widget(Clear, popup);
+    fill_bg(f.buffer_mut(), popup, theme::MODAL_BG);
+    draw_thin_frame(f.buffer_mut(), popup, theme::GRID_AXIS, theme::MODAL_BG);
+    app.hits.modal_rect = popup;
+
+    let inner = Rect {
+        x: popup.x + 3,
+        y: popup.y + 1,
+        width: popup.width.saturating_sub(6),
+        height: popup.height.saturating_sub(2),
+    };
+
+    let modal_bg = Style::default().fg(theme::TEXT).bg(theme::MODAL_BG);
+    let muted_bg = Style::default().fg(theme::MUTED).bg(theme::MODAL_BG);
+    let coral_bg = Style::default().fg(theme::CORAL).bg(theme::MODAL_BG);
+    let amber_bg = Style::default().fg(theme::AMBER).bg(theme::MODAL_BG);
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "Character ID Changed",
+        coral_bg.add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        truncate_chars(
+            &format!("Character ID changed: {} → {}", idc.old_id, idc.new_id),
+            inner.width as usize,
+        ),
+        modal_bg.add_modifier(Modifier::BOLD),
+    )));
+    if idc.target_exists {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            truncate_chars(
+                &format!(
+                    "⚠ '{}' already exists on disk and will be overwritten",
+                    idc.new_id
+                ),
+                inner.width as usize,
+            ),
+            amber_bg.add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        truncate_chars(
+            "Rename replaces the folder on disk; Save as copy keeps the original.",
+            inner.width as usize,
+        ),
+        muted_bg,
+    )));
+    lines.push(Line::from(""));
+
+    let btn_y = inner.y + lines.len() as u16;
+    let ren_pill = " [r] Rename (replace old) ";
+    let copy_pill = " [c] Save as copy ";
+    let esc_pill = " [Esc] Cancel ";
+    let rw = ren_pill.chars().count() as u16;
+    let cw = copy_pill.chars().count() as u16;
+    let ew = esc_pill.chars().count() as u16;
+    if btn_y < inner.y + inner.height {
+        app.hits.modal_hits.push((
+            Rect { x: inner.x, y: btn_y, width: rw, height: 1 },
+            ModalAction::IdChangeRename,
+        ));
+        app.hits.modal_hits.push((
+            Rect { x: inner.x + rw + 2, y: btn_y, width: cw, height: 1 },
+            ModalAction::IdChangeCopy,
+        ));
+        app.hits.modal_hits.push((
+            Rect { x: inner.x + rw + 2 + cw + 2, y: btn_y, width: ew, height: 1 },
+            ModalAction::Close,
+        ));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(ren_pill, theme::badge_coral_solid()),
+        Span::styled("  ", modal_bg),
+        Span::styled(copy_pill, theme::badge_surface_bright()),
+        Span::styled("  ", modal_bg),
+        Span::styled(esc_pill, theme::badge_surface()),
+    ]));
+
+    f.render_widget(Paragraph::new(lines).style(modal_bg), inner);
 }
 
 fn spark_slider_spans(val: f32, width: usize, selected: bool) -> Vec<Span<'static>> {

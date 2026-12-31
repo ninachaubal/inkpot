@@ -259,6 +259,15 @@ pub struct ToolsModal {
     pub cursor: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdChangeModal {
+    pub old_id: String,
+    pub new_id: String,
+    pub target_exists: bool,
+    pub from_synth: bool,
+    pub stay_in_char: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Modal {
     Export(ExportModal),
@@ -266,6 +275,7 @@ pub enum Modal {
     CharSwitcher(CharSwitcherModal),
     UcePicker(UcePickerModal),
     Tools(ToolsModal),
+    IdChange(IdChangeModal),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,6 +292,8 @@ pub enum ModalAction {
     ToolPresetReadOnly,
     ToolPresetOffAll,
     LoadCustomTools,
+    IdChangeRename,
+    IdChangeCopy,
 }
 
 #[derive(Clone, Debug)]
@@ -475,6 +487,7 @@ pub struct LayoutHits {
 pub enum BgMsg {
     Stream(StreamEvent),
     SynthDone(Result<(SynthOutcome, Vec<ModelInfo>), String>),
+    CharactersReloaded(Result<Vec<ModelInfo>, String>),
 }
 
 /// Combined L2 norm threshold across all active pad knobs above which multi-pad stacking enters
@@ -707,6 +720,7 @@ pub struct App {
 
     // Character workbench state
     pub spec: CharacterSpec,
+    pub loaded_char_id: Option<String>,
     pub dirty: bool,
     pub char_pane: CharPane,
     pub left_cursor: usize,
@@ -876,6 +890,7 @@ impl App {
             streaming_single: false,
             active_cancel: None,
             spec: CharacterSpec::default(),
+            loaded_char_id: None,
             dirty: false,
             char_pane: CharPane::Left,
             left_cursor: 0,
@@ -1576,6 +1591,11 @@ impl App {
             self.knobs.insert(k.to_string(), round_tenth(v.clamp(-2.0, 2.0)));
         }
         self.telemetry.cartridge_mb = m.param_bytes as f64 / (1024.0 * 1024.0);
+        self.loaded_char_id = if !m.is_base && char_dir.is_dir() {
+            Some(m.id.clone())
+        } else {
+            None
+        };
         self.dirty = false;
         self.switch_agent_history_to(&self.spec.id.clone());
         self.clamp_char_cursors();
@@ -2570,6 +2590,23 @@ impl App {
         } else {
             slugify_id(&self.spec.id)
         };
+        if let Some(old_id) = self.loaded_char_id.clone() {
+            if char_id != old_id && self.characters_dir.join(&old_id).is_dir() {
+                let target_exists = self.characters_dir.join(&char_id).exists();
+                self.modal = Some(Modal::IdChange(IdChangeModal {
+                    old_id,
+                    new_id: char_id,
+                    target_exists,
+                    from_synth: true,
+                    stay_in_char,
+                }));
+                return;
+            }
+        }
+        self.launch_synthesize_inner(char_id, stay_in_char);
+    }
+
+    fn launch_synthesize_inner(&mut self, char_id: String, stay_in_char: bool) {
         self.spec.id = char_id.clone();
         let char_dir = self.characters_dir.join(&char_id);
         let spec = self.spec.clone();
@@ -2951,6 +2988,7 @@ impl App {
                     match res {
                         Ok((outcome, models)) => {
                             self.dirty = false;
+                            self.loaded_char_id = Some(self.spec.id.clone());
                             self.char_version += 1;
                             if !models.is_empty() {
                                 let target_id = self.spec.id.clone();
@@ -3050,6 +3088,29 @@ impl App {
                         }
                     }
                 }
+                BgMsg::CharactersReloaded(res) => match res {
+                    Ok(models) if !models.is_empty() => {
+                        let cur_id = self
+                            .loaded_char_id
+                            .clone()
+                            .unwrap_or_else(|| self.active_character_id().to_string());
+                        self.models = models;
+                        self.health_characters = self
+                            .models
+                            .iter()
+                            .filter(|m| !m.is_base)
+                            .map(|m| m.id.clone())
+                            .collect();
+                        if let Some(pos) = self.models.iter().position(|m| m.id == cur_id) {
+                            self.active_char_idx = pos;
+                        }
+                        self.clamp_ab_char_a();
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.status_msg = Some(format!("Reload characters failed: {e}"));
+                    }
+                },
             }
         }
         updated
@@ -3253,9 +3314,20 @@ impl App {
                                     if outcome.mutated_spec {
                                         self.dirty = true;
                                         self.just_synthesized_id = None;
-                                        if tc.name == "new_character" && !outcome.is_error {
+                                        let reset_identity = tc.name == "set_identity"
+                                            && !outcome.is_error
+                                            && serde_json::from_str::<serde_json::Value>(
+                                                &tc.arguments,
+                                            )
+                                            .ok()
+                                            .and_then(|v| v.get("reset").and_then(|r| r.as_bool()))
+                                            .unwrap_or(false);
+                                        if (tc.name == "new_character" && !outcome.is_error)
+                                            || reset_identity
+                                        {
                                             // Keep this Inkblot conversation alive under the newly created draft ID
                                             // without clobbering the previous character's saved history.
+                                            self.loaded_char_id = None;
                                             self.agent_history_char_id = self.spec.id.clone();
                                         }
                                         self.agent_last_spec_id = self.spec.id.clone();
@@ -4314,6 +4386,151 @@ impl App {
                     }
                 }
             }
+            Modal::IdChange(idc) => match k.code {
+                KeyCode::Char('r') | KeyCode::Char('R') => self.apply_id_change_rename(idc),
+                KeyCode::Char('c') | KeyCode::Char('C') => self.apply_id_change_copy(idc),
+                KeyCode::Esc => self.apply_id_change_cancel(idc),
+                _ => {
+                    self.modal = Some(Modal::IdChange(idc));
+                }
+            },
+        }
+    }
+
+    fn apply_id_change_rename(&mut self, idc: IdChangeModal) {
+        let valid_slug = |s: &str| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && !s.contains('/')
+                && !s.contains('\\')
+                && !s.contains('\0')
+        };
+        if idc.old_id == idc.new_id || !valid_slug(&idc.old_id) || !valid_slug(&idc.new_id) {
+            self.status_msg = Some(format!("Invalid character rename '{}' → '{}'", idc.old_id, idc.new_id));
+            return;
+        }
+        let old_dir = self.characters_dir.join(&idc.old_id);
+        let new_dir = self.characters_dir.join(&idc.new_id);
+        if new_dir.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&new_dir) {
+                self.status_msg = Some(format!("Rename failed removing '{}': {e}", idc.new_id));
+                return;
+            }
+        }
+        if let Err(e) = std::fs::rename(&old_dir, &new_dir) {
+            self.status_msg = Some(format!("Rename failed: {e}"));
+            return;
+        }
+        // Update `"id"` inside `<new_id>/spec.json` and `<new_id>/character.json` if present.
+        for fname in ["spec.json", "character.json"] {
+            let p = new_dir.join(fname);
+            if p.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("id".into(), serde_json::Value::String(idc.new_id.clone()));
+                            if let Ok(out) = serde_json::to_string_pretty(&v) {
+                                let _ = std::fs::write(&p, out + "\n");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.spec.id = idc.new_id.clone();
+        self.loaded_char_id = Some(idc.new_id.clone());
+
+        // Migrate any open chat thread key/state and Inkblot history referencing old_id.
+        if self.active_thread_char_id == idc.old_id {
+            self.active_thread_char_id = idc.new_id.clone();
+        }
+        if let Some(threads) = self.char_threads.remove(&idc.old_id) {
+            self.char_threads.insert(idc.new_id.clone(), threads);
+        }
+        if let Some(idx) = self.active_thread_idx.remove(&idc.old_id) {
+            self.active_thread_idx.insert(idc.new_id.clone(), idx);
+        }
+        if self.agent_history_char_id == idc.old_id {
+            self.agent_history_char_id = idc.new_id.clone();
+        }
+        if let Some(ah) = self.agent_histories.remove(&idc.old_id) {
+            self.agent_histories.insert(idc.new_id.clone(), ah);
+        }
+        if self.agent_last_spec_id == idc.old_id {
+            self.agent_last_spec_id = idc.new_id.clone();
+        }
+
+        // Refresh models & health_characters list locally.
+        self.models.retain(|m| m.id != idc.new_id || m.is_base);
+        if let Some(m) = self.models.iter_mut().find(|m| m.id == idc.old_id && !m.is_base) {
+            m.id = idc.new_id.clone();
+            if !self.spec.name.trim().is_empty() {
+                m.name = self.spec.name.clone();
+            }
+            if !self.spec.description.trim().is_empty() {
+                m.description = self.spec.description.clone();
+            }
+        } else {
+            let avail: Vec<String> = existing_knob_names(&new_dir).into_iter().collect();
+            self.models.push(ModelInfo {
+                id: idc.new_id.clone(),
+                name: self.spec.name.clone(),
+                description: self.spec.description.clone(),
+                default_knobs: self.spec.pad_defaults.clone(),
+                available_knobs: avail,
+                has_tier_b: false,
+                param_bytes: 0,
+                is_base: false,
+            });
+        }
+        if let Some(pos) = self.models.iter().position(|m| m.id == idc.new_id) {
+            self.active_char_idx = pos;
+        }
+        self.health_characters = self
+            .models
+            .iter()
+            .filter(|m| !m.is_base)
+            .map(|m| m.id.clone())
+            .collect();
+        self.clamp_ab_char_a();
+
+        if idc.from_synth {
+            self.launch_synthesize_inner(idc.new_id, idc.stay_in_char);
+        } else {
+            if let Some(client) = self.client.clone() {
+                let tx = self.bg_tx.clone();
+                std::thread::spawn(move || {
+                    let res = client
+                        .reload_characters()
+                        .and_then(|_| client.list_models());
+                    let _ = tx.send(BgMsg::CharactersReloaded(res));
+                });
+            }
+            self.status_msg = Some(format!("Renamed '{}' → '{}'", idc.old_id, idc.new_id));
+        }
+    }
+
+    fn apply_id_change_copy(&mut self, idc: IdChangeModal) {
+        self.spec.id = idc.new_id.clone();
+        self.loaded_char_id = None;
+        self.dirty = true;
+        if idc.from_synth {
+            self.launch_synthesize_inner(idc.new_id, idc.stay_in_char);
+        } else {
+            self.status_msg = Some(format!(
+                "Saved as copy '{}' — press [s] to synthesize",
+                idc.new_id
+            ));
+        }
+    }
+
+    fn apply_id_change_cancel(&mut self, idc: IdChangeModal) {
+        if !idc.from_synth {
+            self.spec.id = idc.old_id;
+        } else {
+            self.agent_pending_after_synth = false;
         }
     }
 
@@ -4336,6 +4553,7 @@ impl App {
                 let imported = import_v2_card_path(Path::new(&val))?;
                 let new_id = imported.id.clone();
                 self.spec = imported;
+                self.loaded_char_id = None;
                 self.dirty = true;
                 self.switch_agent_history_to(&new_id);
                 self.switch_flow(TopFlow::Character);
@@ -4355,6 +4573,7 @@ impl App {
                 sp.id = id.clone();
                 sp.name = val;
                 self.spec = sp;
+                self.loaded_char_id = None;
                 self.dirty = true;
                 self.switch_agent_history_to(&id);
                 self.switch_flow(TopFlow::Character);
@@ -4397,7 +4616,21 @@ impl App {
                     }
                     EditTarget::Id => {
                         if !val.is_empty() {
-                            self.spec.id = slugify_id(&val);
+                            let new_id = slugify_id(&val);
+                            if let Some(old_id) = self.loaded_char_id.clone() {
+                                if new_id != old_id && self.characters_dir.join(&old_id).is_dir() {
+                                    let target_exists = self.characters_dir.join(&new_id).exists();
+                                    self.modal = Some(Modal::IdChange(IdChangeModal {
+                                        old_id,
+                                        new_id,
+                                        target_exists,
+                                        from_synth: false,
+                                        stay_in_char: false,
+                                    }));
+                                    return Ok(());
+                                }
+                            }
+                            self.spec.id = new_id;
                             self.dirty = true;
                         }
                     }
@@ -4569,7 +4802,9 @@ impl App {
                 }
                 // Clicking outside the modal frame dismisses it cleanly without losing focus.
                 if self.hits.modal_rect.width > 0 && !in_rect(col, row, self.hits.modal_rect) {
-                    self.modal = None;
+                    if let Some(Modal::IdChange(idc)) = self.modal.take() {
+                        self.apply_id_change_cancel(idc);
+                    }
                 }
             }
             _ => {}
@@ -4579,7 +4814,19 @@ impl App {
     fn apply_modal_action(&mut self, action: ModalAction) {
         match action {
             ModalAction::Close => {
-                self.modal = None;
+                if let Some(Modal::IdChange(idc)) = self.modal.take() {
+                    self.apply_id_change_cancel(idc);
+                }
+            }
+            ModalAction::IdChangeRename => {
+                if let Some(Modal::IdChange(idc)) = self.modal.take() {
+                    self.apply_id_change_rename(idc);
+                }
+            }
+            ModalAction::IdChangeCopy => {
+                if let Some(Modal::IdChange(idc)) = self.modal.take() {
+                    self.apply_id_change_copy(idc);
+                }
             }
             ModalAction::Confirm => {
                 let Some(modal) = self.modal.take() else {
