@@ -226,11 +226,6 @@ pub fn run(a: &Args) -> Result<bool, String> {
         return Ok(true);
     }
 
-    // Ensure `--characters` directory exists so `studio` can save new characters cleanly.
-    if !a.characters.exists() {
-        let _ = std::fs::create_dir_all(&a.characters);
-    }
-
     // 2. Connect to existing server OR start in-process ephemeral `inkpot serve`.
     let client = if let Some(url) = &a.server {
         let c = Client::from_url_for("--server", url)?;
@@ -250,6 +245,9 @@ pub fn run(a: &Args) -> Result<bool, String> {
         );
         Some(c)
     } else if let Some(model_path) = a.model.clone().or_else(crate::init::resolve_default_model) {
+        if !a.characters.exists() {
+            let _ = std::fs::create_dir_all(&a.characters);
+        }
         let addr = launch_in_process_server(a, &model_path)?;
         let c = Client::from_addr(addr);
         eprintln!("studio: embedded server listening on {}", c.base_url());
@@ -260,6 +258,11 @@ pub fn run(a: &Args) -> Result<bool, String> {
                 .into(),
         );
     };
+
+    // Ensure `--characters` directory exists so `studio` can save new characters cleanly.
+    if !a.characters.exists() {
+        let _ = std::fs::create_dir_all(&a.characters);
+    }
 
     let mut app = App::new(client, a.characters.clone(), a.workspace.clone())
         .with_max_ctx(a.max_ctx)
