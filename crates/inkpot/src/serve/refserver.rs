@@ -2437,4 +2437,151 @@ mod tests {
         assert_eq!(em2.msg.content, "Hello EN");
         assert_eq!(em2.msg.tool_calls.len(), 1);
     }
+
+    #[test]
+    fn quiet_ephemeral_server_boot_reload_and_chat_produce_zero_stderr() {
+        const PROBE_ENV: &str = "INKPOT_QUIET_STDERR_PROBE";
+        if std::env::var_os(PROBE_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test binary");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "serve::refserver::tests::quiet_ephemeral_server_boot_reload_and_chat_produce_zero_stderr",
+                    "--nocapture",
+                ])
+                .env(PROBE_ENV, "1")
+                .output()
+                .expect("spawn stderr probe subprocess");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "probe subprocess failed (status {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                out.status
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "expected zero stderr bytes in quiet/TUI mode, got {} byte(s):\n{stderr}",
+                out.stderr.len()
+            );
+            return;
+        }
+
+        let t = Tiny::new("quiet-stderr-probe");
+        let cfg = TextConfig::from_json(TINY).unwrap();
+        let chars_root = t.dir.join("chars");
+        let _ = std::fs::remove_dir_all(&chars_root);
+        let stray = chars_root.join("stray_notes");
+        let base_char = chars_root.join("base_char");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::create_dir_all(&base_char).unwrap();
+        std::fs::write(stray.join("readme.txt"), "not a cartridge").unwrap();
+
+        let write_base_cart = |dir: &std::path::Path, id: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut cart = crate::cartridge::synthetic_all_targets_cartridge(&cfg);
+            cart.manifest.id = id.into();
+            cart.manifest.name = id.into();
+            cart.manifest.target_trunk = Some("base".into());
+            cart.manifest.default_knobs = BTreeMap::from([("warmth".into(), 0.25)]);
+            std::fs::write(
+                dir.join("character.json"),
+                serde_json::to_string_pretty(&cart.manifest.to_json_value()).unwrap(),
+            )
+            .unwrap();
+            let mut entries = Vec::new();
+            for (kname, map) in &cart.knobs {
+                for (&(layer, target), pair) in map {
+                    let pref = format!("knob.{kname}.layers.{layer}.{}", target.knob_proj_name());
+                    entries.push((
+                        format!("{pref}.A"),
+                        crate::safetensors::Dtype::F32,
+                        vec![pair.rank as u64, pair.in_dim as u64],
+                        pair.a.to_f32().iter().flat_map(|x| x.to_le_bytes()).collect(),
+                    ));
+                    entries.push((
+                        format!("{pref}.B"),
+                        crate::safetensors::Dtype::F32,
+                        vec![pair.out_dim as u64, pair.rank as u64],
+                        pair.b.to_f32().iter().flat_map(|x| x.to_le_bytes()).collect(),
+                    ));
+                }
+            }
+            crate::export::write_safetensors(&dir.join("knobs.safetensors"), &entries, &[]).unwrap();
+        };
+
+        write_base_cart(&base_char, "base_char");
+
+        let a = Args {
+            model: t.dir.join("model.safetensors"),
+            ckpt: t.dir.clone(),
+            port: 0,
+            max_ctx: 64,
+            threads: 1,
+            chunk: 16,
+            trunk: "instruct".into(),
+            edit: None,
+            cartridge: None,
+            characters: Some(chars_root.clone()),
+            model_id: Some("tiny".into()),
+            max_lifetime: None,
+            pidfile: None,
+            record: None,
+            f32_sampler: true,
+            keepalive: None,
+            profile: None,
+            bandwidth: None,
+            max_body: 1 << 20,
+            quiet: true,
+        };
+        let (tok, tpl) = tiny_text();
+        let addr = start_ephemeral_with(a, tok, Some(tpl), Trunk::Instruct).unwrap();
+
+        // 1. Initial health & reload with both a non-cartridge dir and a target_trunk="base" character.
+        let (code, body) = call(addr, "GET", "/health", "");
+        assert_eq!(code, 200, "{body}");
+        let (code, body) = call(addr, "POST", "/v1/characters/reload", "");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["characters"], json!(["base_char"]));
+
+        // 2. Add a second base-trunk character + another stray directory, reload, then delete it and reload.
+        let base_char_2 = chars_root.join("base_char_2");
+        let stray_2 = chars_root.join("scratch");
+        std::fs::create_dir_all(&stray_2).unwrap();
+        write_base_cart(&base_char_2, "base_char_2");
+        let (code, body) = call(addr, "POST", "/v1/characters/reload", "");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["characters"], json!(["base_char", "base_char_2"]));
+
+        std::fs::remove_dir_all(&base_char_2).unwrap();
+        let (code, body) = call(addr, "POST", "/v1/characters/reload", "");
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["characters"], json!(["base_char"]));
+
+        // 3. Chat completion in quiet mode must also produce zero stderr.
+        let (code, body) = call(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            r#"{"model":"base_char","messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":4}"#,
+        );
+        assert_eq!(code, 200, "{body}");
+
+        // 4. Base trunk notice is suppressed under quiet=true, and TUI guard suppresses even non-quiet calls.
+        crate::serve::warn_if_base_trunk_quiet(Trunk::Base, true);
+        crate::set_tui_stderr_suppressed(true);
+        let reg = crate::cartridge::Registry::load("tiny", None, Some(&chars_root), &cfg).unwrap();
+        reg.warn_trunk_mismatches("instruct");
+        crate::serve::warn_if_base_trunk(Trunk::Base);
+        crate::set_tui_stderr_suppressed(false);
+        assert_eq!(
+            reg.trunk_mismatches("instruct"),
+            vec![("base_char".to_string(), "base".to_string())]
+        );
+
+        let _ = std::fs::remove_dir_all(&t.dir);
+    }
 }

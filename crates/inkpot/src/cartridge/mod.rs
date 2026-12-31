@@ -2251,4 +2251,62 @@ mod tests {
         // Other knobs on Tier-B (e.g. rigor) remain linear
         assert_eq!(effective_knob_multiplier("rigor", Target::CtrlGain(CtlSlot::Attn), -1.5), -1.5);
     }
+
+    #[test]
+    fn registry_load_quiet_and_warn_trunk_mismatches_quiet_skip_stray_and_preserve_mismatches() {
+        let cfg = TextConfig::from_json(TINY).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "inkpot-reg-quiet-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let d = cfg.hidden as u64;
+        let ka = vec![0u8; (2 * d as usize) * 4];
+        let kb = vec![0u8; (d as usize * 2) * 4];
+        let knobs_st = build(
+            &[
+                ("knob.w.layers.0.attn.wo_ud.A", "F32", &[2, d], ka),
+                ("knob.w.layers.0.attn.wo_ud.B", "F32", &[d, 2], kb),
+            ],
+            None,
+        );
+
+        let stray = root.join("stray_notes");
+        let base_dir = root.join("base_char");
+        let inst_dir = root.join("inst_char");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(&inst_dir).unwrap();
+        std::fs::write(stray.join("readme.txt"), "not a cartridge").unwrap();
+        std::fs::write(
+            base_dir.join("character.json"),
+            r#"{"id":"base_char","name":"Base Char","target_trunk":"base"}"#,
+        )
+        .unwrap();
+        std::fs::write(base_dir.join("knobs.safetensors"), &knobs_st).unwrap();
+        std::fs::write(
+            inst_dir.join("character.json"),
+            r#"{"id":"inst_char","name":"Inst Char","target_trunk":"instruct"}"#,
+        )
+        .unwrap();
+        std::fs::write(inst_dir.join("knobs.safetensors"), &knobs_st).unwrap();
+
+        let reg = Registry::load_quiet("inkling-2-mini", None, Some(&root), &cfg, true).unwrap();
+        assert_eq!(reg.order, vec!["base_char", "inst_char"]);
+        // Quiet warning path does not panic and preserves mismatch reporting.
+        reg.warn_trunk_mismatches_quiet("instruct", true);
+        assert_eq!(
+            reg.trunk_mismatches("instruct"),
+            vec![("base_char".to_string(), "base".to_string())]
+        );
+        assert_eq!(
+            reg.trunk_mismatches("base"),
+            vec![("inst_char".to_string(), "instruct".to_string())]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
