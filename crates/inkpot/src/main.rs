@@ -3,6 +3,11 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage:
+  inkpot init [--model <dir-or-model.safetensors>] [--uce-dir <dir>]
+              [--characters <dir>] [--no-pack] [--no-starters] [--yes]
+      idempotent first-time setup: download or register Inkling-2-Mini + uce-gemma, install
+      basis bank, pack weights (macOS), synthesize starter characters, and write ~/.inkpot/config.json.
+
   inkpot synth (--spec <spec.json> | --import-card-v2 <card.json|card.png>) --out <char_dir>
                [--basis <inkpot-basis-v1.safetensors>] [--uce-dir <uce-gemma-dir>]
                [--harvest <model.safetensors> [--threads 12]]
@@ -19,7 +24,7 @@ usage:
                 [--experimental-use-inkling-base [--trunk auto|instruct|base]]
       interactive ratatui character studio (Chat <-> Character, 3+1 2D XY pads, Inkblot ^W, A/B Split).
 
-  inkpot serve <file.safetensors> [options]   (see `inkpot serve --help` and docs/SERVE.md)
+  inkpot serve [<file.safetensors>] [options]   (see `inkpot serve --help` and docs/SERVE.md)
       OpenAI-compatible chat endpoint on 127.0.0.1 with character routing, live knobs, and atomic reload.
 
   inkpot export --cartridge <dir> --out <path> --format peft-vllm|peft-hf|gguf|inkpot|v2-json
@@ -482,6 +487,7 @@ fn export_cmd(args: &[String]) -> Result<bool, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("init") => inkpot::init::cli(&args[1..]),
         Some("inspect") => inspect(&args[1..]),
         Some("bandwidth") => bandwidth(&args[1..]),
         Some("flops") => flops(&args[1..]),

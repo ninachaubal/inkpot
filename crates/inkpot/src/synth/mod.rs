@@ -46,7 +46,7 @@ usage:
 fn search_basis_candidates_with(
     env_val: Option<String>,
     candidates: &[&str],
-    home_dir: Option<PathBuf>,
+    inkpot_dir: Option<PathBuf>,
     home_filename: &str,
     cwd: Option<&Path>,
     search_exe_and_manifest: bool,
@@ -66,8 +66,8 @@ fn search_basis_candidates_with(
             return Some(p);
         }
     }
-    if let Some(home) = home_dir {
-        let p = home.join(".inkpot").join(home_filename);
+    if let Some(dir) = inkpot_dir {
+        let p = dir.join(home_filename);
         if p.is_file() {
             return Some(p);
         }
@@ -102,7 +102,7 @@ pub fn find_basis() -> Option<PathBuf> {
     search_basis_candidates_with(
         std::env::var("INKPOT_BASIS").ok(),
         &DEFAULT_BASIS_CANDIDATES,
-        std::env::var("HOME").ok().map(PathBuf::from),
+        crate::init::inkpot_home(),
         "inkpot-basis-v1.safetensors",
         None,
         true,
@@ -117,17 +117,18 @@ pub fn find_basis_for_trunk(trunk: &str) -> Option<PathBuf> {
 }
 
 pub fn find_basis_for_trunk_quiet(trunk: &str, quiet: bool) -> Option<PathBuf> {
-    find_basis_for_trunk_with(
+    find_basis_for_trunk_in(
         trunk,
         std::env::var("INKPOT_BASIS_BASE").ok(),
         std::env::var("INKPOT_BASIS").ok(),
-        std::env::var("HOME").ok().map(PathBuf::from),
+        crate::init::inkpot_home(),
         None,
         true,
         quiet,
     )
 }
 
+#[cfg(test)]
 fn find_basis_for_trunk_with(
     trunk: &str,
     env_base: Option<String>,
@@ -137,11 +138,31 @@ fn find_basis_for_trunk_with(
     search_exe_and_manifest: bool,
     quiet: bool,
 ) -> Option<PathBuf> {
+    find_basis_for_trunk_in(
+        trunk,
+        env_base,
+        env_instruct,
+        home_dir.map(|h| h.join(".inkpot")),
+        cwd,
+        search_exe_and_manifest,
+        quiet,
+    )
+}
+
+fn find_basis_for_trunk_in(
+    trunk: &str,
+    env_base: Option<String>,
+    env_instruct: Option<String>,
+    inkpot_dir: Option<PathBuf>,
+    cwd: Option<&Path>,
+    search_exe_and_manifest: bool,
+    quiet: bool,
+) -> Option<PathBuf> {
     if trunk.trim().eq_ignore_ascii_case("base") {
         if let Some(p) = search_basis_candidates_with(
             env_base,
             &DEFAULT_BASE_BASIS_CANDIDATES,
-            home_dir.clone(),
+            inkpot_dir.clone(),
             "inkpot-basis-base-v1.safetensors",
             cwd,
             search_exe_and_manifest,
@@ -151,7 +172,7 @@ fn find_basis_for_trunk_with(
         if let Some(fallback) = search_basis_candidates_with(
             env_instruct,
             &DEFAULT_BASIS_CANDIDATES,
-            home_dir,
+            inkpot_dir,
             "inkpot-basis-v1.safetensors",
             cwd,
             search_exe_and_manifest,
@@ -170,7 +191,7 @@ fn find_basis_for_trunk_with(
         search_basis_candidates_with(
             env_instruct,
             &DEFAULT_BASIS_CANDIDATES,
-            home_dir,
+            inkpot_dir,
             "inkpot-basis-v1.safetensors",
             cwd,
             search_exe_and_manifest,
@@ -179,19 +200,7 @@ fn find_basis_for_trunk_with(
 }
 
 fn resolve_default_uce_dir() -> Option<PathBuf> {
-    if let Ok(env_p) = std::env::var("INKPOT_UCE_DIR") {
-        let p = PathBuf::from(env_p);
-        if p.join("encoder.safetensors").is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(home).join(".inkpot").join("uce-gemma");
-        if p.join("encoder.safetensors").is_file() {
-            return Some(p);
-        }
-    }
-    None
+    crate::init::resolve_default_uce_dir()
 }
 
 /// In-process cartridge + 3+1 pad synthesis entry point used by `inkpot studio` (`^S`).

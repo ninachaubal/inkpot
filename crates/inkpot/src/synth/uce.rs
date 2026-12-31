@@ -517,24 +517,10 @@ fn load_labels_csv(path: &Path, num_features: usize) -> Result<Vec<String>, Stri
     Ok(labels)
 }
 
-/// Resolve `labels.csv` from `$INKPOT_UCE_DIR/labels.csv` or `$HOME/.inkpot/uce-gemma/labels.csv`.
+/// Resolve `labels.csv` from `$INKPOT_UCE_DIR/labels.csv`, `~/.inkpot/config.json` (`uce_dir`),
+/// or `$INKPOT_HOME/uce-gemma/labels.csv`.
 pub fn resolve_labels_csv() -> Option<PathBuf> {
-    if let Ok(env_p) = std::env::var("INKPOT_UCE_DIR") {
-        let p = PathBuf::from(env_p).join("labels.csv");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(home)
-            .join(".inkpot")
-            .join("uce-gemma")
-            .join("labels.csv");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    crate::init::resolve_default_uce_file("labels.csv")
 }
 
 /// Load the 3,964 `language_structure` concepts (`[58347..62311)`) from a `labels.csv` path.

@@ -50,7 +50,7 @@ use crate::routes::{RouteMap, Routes};
 use crate::safetensors::SafeTensors;
 
 const USAGE: &str = "\
-usage: inkpot serve <model.safetensors> [--ckpt <dir>] [--port 18431] [--max-ctx <auto>] [--chunk 512] [--kv half] [--pack <f>]
+usage: inkpot serve [<model.safetensors>] [--ckpt <dir>] [--port 18431] [--max-ctx <auto>] [--chunk 512] [--kv half] [--pack <f>]
                     [--model-id inkling-2-mini] [--no-reuse] [--exact-resume] [--idle-release <s>] [--max-lifetime <s>]
                     [--pidfile <f>] [--record <dir>] [--abort-under 15] [--start-min 50] [--no-pack] [--sampler f32|exact]
                     [--spec auto|off] [--no-spec] [--mtp <mtp.safetensors>]
@@ -156,7 +156,7 @@ impl Args {
 }
 
 pub fn cli(args: &[String]) -> Result<bool, String> {
-    if args.iter().any(|a| a == "--help" || a == "-h") || args.is_empty() {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{USAGE}");
         return Ok(true);
     }
@@ -173,9 +173,22 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
     )?;
     let model = match f.positional.as_slice() {
         [p] => PathBuf::from(p),
+        [] => crate::init::resolve_default_model().ok_or_else(|| {
+            format!(
+                "serve takes one safetensors file — no model configured, run `inkpot init` (or pass <model.safetensors>)\n{USAGE}"
+            )
+        })?,
         _ => return Err(format!("serve takes one safetensors file\n{USAGE}")),
     };
     let secs = |v: Option<f64>| v.filter(|s| *s > 0.0).map(Duration::from_secs_f64);
+    let cartridge = f.take("cartridge").map(PathBuf::from);
+    let characters = f.take("characters").map(PathBuf::from).or_else(|| {
+        if cartridge.is_none() {
+            crate::init::resolve_default_characters_dir()
+        } else {
+            None
+        }
+    });
     let mut a = Args {
         ckpt: f.take("ckpt").map(PathBuf::from).unwrap_or_else(|| model.parent().unwrap_or(std::path::Path::new(".")).to_path_buf()),
         model,
@@ -205,8 +218,8 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         trunk: f.take("trunk").unwrap_or_else(|| "auto".into()),
         experimental_base: f.switch("experimental-use-inkling-base"),
         edit: f.take("edit").map(PathBuf::from),
-        cartridge: f.take("cartridge").map(PathBuf::from),
-        characters: f.take("characters").map(PathBuf::from),
+        cartridge,
+        characters,
         f32_sampler: match f.take("sampler").as_deref() {
             None | Some("f32") => true,
             Some("exact") => false,

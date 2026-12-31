@@ -16,6 +16,7 @@ pub mod export;
 pub mod formats;
 #[cfg(target_os = "macos")]
 pub mod gpu;
+pub mod init;
 pub mod inkling;
 pub mod inspect;
 pub mod meter;

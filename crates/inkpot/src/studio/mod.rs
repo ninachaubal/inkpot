@@ -72,9 +72,11 @@ usage:
     note that `setsid`/`nohup` grandchildren can outlive the process group even though the tool
     returns at the deadline).
   - With --server <url>: connects to a running `inkpot serve` instance.
-  - With <model.safetensors> (no --server): starts `inkpot serve` in-process on an ephemeral
-    127.0.0.1:0 port (--slots 3 --batch 2 --default-effort low and RAM-aware --max-ctx on Metal,
-    --backend ref --max-ctx 8192 on Linux).
+  - With <model.safetensors> (or configured via `inkpot init`, when --server is omitted):
+    starts `inkpot serve` in-process on an ephemeral 127.0.0.1:0 port (--slots 3 --batch 2
+    --default-effort low and RAM-aware --max-ctx on Metal, --backend ref --max-ctx 8192 on Linux).
+  - With --characters <dir>: character directory (defaults to ~/.inkpot/config.json characters_dir
+    or ~/.inkpot/characters if present, falling back to ./characters).
   - With --dump-screens <out_dir>: renders the 4 demo screens headlessly via TestBackend
     (128x38) to <out_dir>/{chat_live,chat_ab_split,character_sheet,character_agent}.{svg,png} and exits.
 ";
@@ -137,19 +139,30 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let raw_agent_model = f.take("agent-model");
     let agent_model_explicit = raw_agent_model.is_some();
     let agent_model = raw_agent_model.unwrap_or_else(|| "inkling-2-mini".into());
+    let server = f.take("server");
+    let dump_screens = f.take("dump-screens").map(PathBuf::from);
+    let model = model.or_else(|| {
+        if server.is_none() && dump_screens.is_none() {
+            crate::init::resolve_default_model()
+        } else {
+            None
+        }
+    });
+    let characters = f
+        .take("characters")
+        .map(PathBuf::from)
+        .or_else(crate::init::resolve_default_characters_dir)
+        .unwrap_or_else(|| PathBuf::from("characters"));
     let a = Args {
         model,
-        characters: f
-            .take("characters")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("characters")),
+        characters,
         workspace: f
             .take("workspace")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
         allow_bash: f.switch("allow-bash"),
         agent_workspace_tools: f.switch("agent-workspace-tools"),
-        server: f.take("server"),
+        server,
         trunk: f.take("trunk").unwrap_or_else(|| "auto".into()),
         experimental_base: f.switch("experimental-use-inkling-base"),
         agent_server: f.take("agent-server"),
@@ -165,7 +178,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         default_effort: f.take("default-effort").unwrap_or_else(|| "low".into()),
         backend: f.take("backend"),
         threads: f.num("threads")?.unwrap_or(12),
-        dump_screens: f.take("dump-screens").map(PathBuf::from),
+        dump_screens,
     };
     f.done()?;
     crate::serve::Trunk::validate_flag(&a.trunk)?;
@@ -236,14 +249,16 @@ pub fn run(a: &Args) -> Result<bool, String> {
             h.characters.len()
         );
         Some(c)
-    } else if let Some(model_path) = &a.model {
-        let addr = launch_in_process_server(a, model_path)?;
+    } else if let Some(model_path) = a.model.clone().or_else(crate::init::resolve_default_model) {
+        let addr = launch_in_process_server(a, &model_path)?;
         let c = Client::from_addr(addr);
         eprintln!("studio: embedded server listening on {}", c.base_url());
         Some(c)
     } else {
-        // Allow launching in offline character-workbench / preview mode if neither --server nor <model> is given.
-        None
+        return Err(
+            "no model configured — run `inkpot init` (or pass <model.safetensors> / --server <url>)"
+                .into(),
+        );
     };
 
     let mut app = App::new(client, a.characters.clone(), a.workspace.clone())
