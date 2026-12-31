@@ -1730,11 +1730,6 @@ impl<'a> Engine<'a> {
         self.encode_at_with_adapter(rec, s, s.pos, head, adapter)
     }
 
-    /// `encode` at position `pos` of `s` (S1a: the verify's rows, each at its own position of one session).
-    pub(crate) fn encode_at(&self, rec: &mut Rec, s: &Session, pos: usize, head: bool) -> Result<(), String> {
-        self.encode_at_with_adapter(rec, s, pos, head, None)
-    }
-
     pub(crate) fn encode_at_with_adapter(&self, rec: &mut Rec, s: &Session, pos: usize, head: bool, adapter: Option<&super::cartridge::GpuActiveAdapter>) -> Result<(), String> {
         let c = &self.cfg;
         let w = &self.w;

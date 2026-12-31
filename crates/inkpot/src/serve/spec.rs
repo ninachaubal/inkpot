@@ -56,8 +56,8 @@ pub fn gumbel_max_sample_cpu(logits: &[f32], inv_t: f32, seed: u64) -> (u32, f32
     let mut best_gk = f32::NEG_INFINITY;
     let mut best_id = u32::MAX;
     let mut best_scaled = f32::NEG_INFINITY;
-    let mut max_scaled = f32::NEG_INFINITY;
-    let mut sum_exp = 0.0f32;
+    let mut max_scaled = f64::NEG_INFINITY;
+    let mut sum_exp = 0.0f64;
     for (v, &lg) in logits.iter().enumerate() {
         let scaled = lg * inv_t;
         let gkey = scaled + gumbel_noise_f32(seed, v as u32);
@@ -66,17 +66,18 @@ pub fn gumbel_max_sample_cpu(logits: &[f32], inv_t: f32, seed: u64) -> (u32, f32
             best_id = v as u32;
             best_scaled = scaled;
         }
+        let sf = scaled as f64;
         if sum_exp == 0.0 {
-            max_scaled = scaled;
+            max_scaled = sf;
             sum_exp = 1.0;
-        } else if scaled > max_scaled {
-            sum_exp = 1.0 + sum_exp * (max_scaled - scaled).exp();
-            max_scaled = scaled;
+        } else if sf > max_scaled {
+            sum_exp = 1.0 + sum_exp * (max_scaled - sf).exp();
+            max_scaled = sf;
         } else {
-            sum_exp += (scaled - max_scaled).exp();
+            sum_exp += (sf - max_scaled).exp();
         }
     }
-    let q = (best_scaled - max_scaled).exp() / sum_exp;
+    let q = ((best_scaled as f64 - max_scaled).exp() / sum_exp) as f32;
     (best_id, q)
 }
 

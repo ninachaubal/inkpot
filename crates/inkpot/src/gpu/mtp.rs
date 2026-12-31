@@ -975,21 +975,6 @@ impl MtpModel {
         &metal::buffer_slice::<f32>(&self.arena, self.p.floats)[off..off + self.valid]
     }
 
-    /// Read back the GPU-computed fold & fold_bias (for tests comparing `load_gpu` vs CPU `Drafter::load`).
-    #[cfg(test)]
-    pub(crate) fn read_fold_for_test(&self) -> (Vec<f32>, Vec<f32>) {
-        let n = self.valid * self.cfg.rank;
-        let fd = match self.opts.fold {
-            Fold::F32 => metal::buffer_slice::<f32>(&self.fold, n).to_vec(),
-            Fold::Bf16 => metal::buffer_slice::<u16>(&self.fold, n)
-                .iter()
-                .map(|&b| bf16_to_f32(b))
-                .collect(),
-        };
-        let fb = metal::buffer_slice::<f32>(&self.fold_bias, self.valid).to_vec();
-        (fd, fb)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn go<P: Copy>(
         &self,
