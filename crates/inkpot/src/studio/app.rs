@@ -273,6 +273,7 @@ pub enum Modal {
     Export(ExportModal),
     Prompt(PromptModal),
     CharSwitcher(CharSwitcherModal),
+    ConfirmDeleteCharacter { id: String, name: String },
     UcePicker(UcePickerModal),
     Tools(ToolsModal),
     IdChange(IdChangeModal),
@@ -286,6 +287,8 @@ pub enum ModalAction {
     ExportToggleTierB,
     ExportEditPath,
     SelectCharRow(usize),
+    RequestDeleteCharRow(usize),
+    ConfirmDeleteChar,
     ToggleUceRow(usize),
     ToggleToolRow(usize),
     ToolPresetPi4,
@@ -3106,6 +3109,8 @@ impl App {
                             .collect();
                         if let Some(pos) = self.models.iter().position(|m| m.id == cur_id) {
                             self.active_char_idx = pos;
+                        } else {
+                            self.active_char_idx = Self::pick_default_char_idx(&self.models);
                         }
                         self.clamp_ab_char_a();
                     }
@@ -4310,8 +4315,21 @@ impl App {
                     let row = cs.rows.get(cs.cursor).cloned();
                     self.apply_char_switcher_row(row);
                 }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    let row_idx = cs.cursor;
+                    self.request_delete_char_switcher_row(cs, row_idx);
+                }
                 _ => {
                     self.modal = Some(Modal::CharSwitcher(cs));
+                }
+            },
+            Modal::ConfirmDeleteCharacter { id, name } => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.apply_delete_character(&id);
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => return,
+                _ => {
+                    self.modal = Some(Modal::ConfirmDeleteCharacter { id, name });
                 }
             },
             Modal::UcePicker(mut up) => match k.code {
@@ -4549,6 +4567,142 @@ impl App {
             }
             None => {}
         }
+    }
+
+    fn request_delete_char_switcher_row(&mut self, cs: CharSwitcherModal, row_idx: usize) {
+        match cs.rows.get(row_idx) {
+            Some(CharSwitcherRow::Model(mi)) => {
+                if let Some(m) = self.models.get(*mi).cloned() {
+                    if m.is_base || m.id == "base" || m.id == "__base__" {
+                        self.status_msg = Some("Cannot delete the stock base model".into());
+                        self.modal = Some(Modal::CharSwitcher(cs));
+                        return;
+                    }
+                    let name = if !m.name.trim().is_empty() {
+                        m.name
+                    } else {
+                        m.id.clone()
+                    };
+                    self.modal = Some(Modal::ConfirmDeleteCharacter { id: m.id, name });
+                } else {
+                    self.modal = Some(Modal::CharSwitcher(cs));
+                }
+            }
+            Some(CharSwitcherRow::NewCharacter) | None => {
+                self.modal = Some(Modal::CharSwitcher(cs));
+            }
+        }
+    }
+
+    fn apply_delete_character(&mut self, id: &str) {
+        let valid_slug = !id.is_empty()
+            && id != "."
+            && id != ".."
+            && !id.contains('/')
+            && !id.contains('\\')
+            && !id.contains('\0');
+        if !valid_slug {
+            self.status_msg = Some(format!("Invalid character ID '{id}'"));
+            return;
+        }
+        if id == "base"
+            || id == "__base__"
+            || self.models.iter().any(|m| m.id == id && m.is_base)
+        {
+            self.status_msg = Some("Cannot delete the stock base model".into());
+            return;
+        }
+
+        let char_dir = self.characters_dir.join(id);
+        if char_dir.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&char_dir) {
+                self.status_msg = Some(format!("Delete failed for '{id}': {e}"));
+                return;
+            }
+        }
+
+        let prev_active_id = self.active_character_id().to_string();
+        let was_active = prev_active_id == id
+            || self.spec.id == id
+            || self.loaded_char_id.as_deref() == Some(id);
+
+        if was_active {
+            self.cancel_streaming();
+            self.cancel_agent_streaming();
+        }
+
+        self.char_threads.remove(id);
+        self.active_thread_idx.remove(id);
+        self.agent_histories.remove(id);
+        self.models.retain(|m| m.id != id || m.is_base);
+        self.health_characters.retain(|c| c != id);
+        if self.ab_snap_a.as_ref().is_some_and(|s| s.char_id == id) {
+            self.ab_snap_a = None;
+        }
+
+        if self.active_thread_char_id == id {
+            self.turns.clear();
+            self.chat_compacted_from = 0;
+            self.chat_last_prompt_tokens = 0;
+            self.chat_last_usage_prompt_chars = 0;
+            self.chat_pending_wire_chars = 0;
+            self.composer.clear();
+            self.composer_cursor = 0;
+            self.chat_scroll = 0;
+            self.split = None;
+            self.tool_rounds_used = 0;
+            self.active_thread_char_id.clear();
+        }
+        if self.agent_history_char_id == id {
+            self.agent_turns.clear();
+            self.agent_compacted_from = 0;
+            self.agent_last_prompt_tokens = 0;
+            self.agent_last_usage_prompt_chars = 0;
+            self.agent_pending_wire_chars = 0;
+            self.agent_last_spec_id.clear();
+            self.agent_last_spec_hash = 0;
+            self.agent_scroll = 0;
+            self.agent_tool_rounds_used = 0;
+            self.agent_history_char_id.clear();
+        }
+
+        if was_active {
+            if self.models.is_empty() {
+                self.active_char_idx = 0;
+                self.loaded_char_id = None;
+                let fallback_id = self.base_model_id.clone();
+                self.spec =
+                    load_or_init_spec(&self.characters_dir.join(&fallback_id), &fallback_id);
+                self.dirty = false;
+                self.switch_character_thread(&fallback_id);
+                self.switch_agent_history_to(&fallback_id);
+                self.clamp_char_cursors();
+            } else {
+                self.active_char_idx = Self::pick_default_char_idx(&self.models);
+                let target_id = self.active_character_id().to_string();
+                self.switch_character_thread(&target_id);
+                self.sync_active_character();
+            }
+        } else if let Some(pos) = self.models.iter().position(|m| m.id == prev_active_id) {
+            self.active_char_idx = pos;
+        } else if !self.models.is_empty() {
+            self.active_char_idx = Self::pick_default_char_idx(&self.models);
+            let target_id = self.active_character_id().to_string();
+            self.switch_character_thread(&target_id);
+            self.sync_active_character();
+        }
+        self.clamp_ab_char_a();
+
+        if let Some(client) = self.client.clone() {
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let res = client
+                    .reload_characters()
+                    .and_then(|_| client.list_models());
+                let _ = tx.send(BgMsg::CharactersReloaded(res));
+            });
+        }
+        self.status_msg = Some(format!("Deleted '{id}'"));
     }
 
     fn submit_prompt(&mut self, pr: &PromptModal) -> Result<(), String> {
@@ -4882,6 +5036,16 @@ impl App {
                     None
                 };
                 self.apply_char_switcher_row(row);
+            }
+            ModalAction::RequestDeleteCharRow(idx) => {
+                if let Some(Modal::CharSwitcher(cs)) = self.modal.take() {
+                    self.request_delete_char_switcher_row(cs, idx);
+                }
+            }
+            ModalAction::ConfirmDeleteChar => {
+                if let Some(Modal::ConfirmDeleteCharacter { id, .. }) = self.modal.take() {
+                    self.apply_delete_character(&id);
+                }
             }
             ModalAction::ToggleUceRow(idx) => {
                 let pin_opt = if let Some(Modal::UcePicker(ref mut up)) = self.modal {

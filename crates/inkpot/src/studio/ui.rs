@@ -55,6 +55,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
             Modal::Export(ex) => render_export_modal(f, area, app, &ex),
             Modal::Prompt(pr) => render_prompt_modal(f, area, app, &pr),
             Modal::CharSwitcher(cs) => render_char_switcher_modal(f, area, app, &cs),
+            Modal::ConfirmDeleteCharacter { id, name } => {
+                render_confirm_delete_char_modal(f, area, app, &id, &name)
+            }
             Modal::UcePicker(up) => render_uce_picker_modal(f, area, app, &up),
             Modal::Tools(tm) => render_tools_modal(f, area, app, &tm),
             Modal::IdChange(idc) => render_id_change_modal(f, area, app, &idc),
@@ -3370,19 +3373,118 @@ fn render_char_switcher_modal(f: &mut Frame, area: Rect, app: &mut App, cs: &Cha
 
     lines.push(Line::from(""));
     let close_y = inner.y + lines.len() as u16;
+    let del_pill = " [d] Delete ";
     let close_pill = " [Esc] Close ";
+    let dw = del_pill.chars().count() as u16;
+    let cw = close_pill.chars().count() as u16;
+    let can_delete_cur = matches!(
+        cs.rows.get(cs.cursor),
+        Some(CharSwitcherRow::Model(mi))
+            if app.models.get(*mi).is_some_and(|m| !m.is_base && m.id != "base" && m.id != "__base__")
+    );
     app.hits.modal_hits.push((
         Rect {
             x: inner.x,
             y: close_y,
-            width: close_pill.chars().count() as u16,
+            width: dw,
+            height: 1,
+        },
+        ModalAction::RequestDeleteCharRow(cs.cursor),
+    ));
+    app.hits.modal_hits.push((
+        Rect {
+            x: inner.x + dw + 2,
+            y: close_y,
+            width: cw,
             height: 1,
         },
         ModalAction::Close,
     ));
-    lines.push(Line::from(Span::styled(close_pill, theme::badge_surface())));
+    let del_style = if can_delete_cur {
+        theme::badge_coral_soft()
+    } else {
+        theme::badge_surface()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(del_pill, del_style),
+        Span::styled("  ", modal_bg),
+        Span::styled(close_pill, theme::badge_surface()),
+        Span::styled("   ↑/↓ · Enter switch · d / Del delete", muted_bg),
+    ]));
 
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_confirm_delete_char_modal(
+    f: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    id: &str,
+    name: &str,
+) {
+    let popup_w = 68u16.min(area.width.saturating_sub(4));
+    let popup_h = 8u16.min(area.height.saturating_sub(2));
+    let popup = centered_rect(area, popup_w, popup_h);
+    f.render_widget(Clear, popup);
+    fill_bg(f.buffer_mut(), popup, theme::MODAL_BG);
+    draw_thin_frame(f.buffer_mut(), popup, theme::GRID_AXIS, theme::MODAL_BG);
+    app.hits.modal_rect = popup;
+
+    let inner = Rect {
+        x: popup.x + 3,
+        y: popup.y + 1,
+        width: popup.width.saturating_sub(6),
+        height: popup.height.saturating_sub(2),
+    };
+
+    let modal_bg = Style::default().fg(theme::TEXT).bg(theme::MODAL_BG);
+    let muted_bg = Style::default().fg(theme::MUTED).bg(theme::MODAL_BG);
+    let coral_bg = Style::default().fg(theme::CORAL).bg(theme::MODAL_BG);
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "Delete Character",
+        coral_bg.add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        truncate_chars(
+            &format!("Delete character '{name}' ({id})?"),
+            inner.width as usize,
+        ),
+        modal_bg.add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        truncate_chars(
+            &format!("Removes {id}/ from characters directory on disk."),
+            inner.width as usize,
+        ),
+        muted_bg,
+    )));
+    lines.push(Line::from(""));
+
+    let btn_y = inner.y + lines.len() as u16;
+    let del_pill = " [y] Delete ";
+    let esc_pill = " [Esc] Cancel ";
+    let dw = del_pill.chars().count() as u16;
+    let ew = esc_pill.chars().count() as u16;
+    if btn_y < inner.y + inner.height {
+        app.hits.modal_hits.push((
+            Rect { x: inner.x, y: btn_y, width: dw, height: 1 },
+            ModalAction::ConfirmDeleteChar,
+        ));
+        app.hits.modal_hits.push((
+            Rect { x: inner.x + dw + 2, y: btn_y, width: ew, height: 1 },
+            ModalAction::Close,
+        ));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(del_pill, theme::badge_coral_solid()),
+        Span::styled("  ", modal_bg),
+        Span::styled(esc_pill, theme::badge_surface()),
+    ]));
+
+    f.render_widget(Paragraph::new(lines).style(modal_bg), inner);
 }
 
 fn render_uce_picker_modal(f: &mut Frame, area: Rect, app: &mut App, up: &UcePickerModal) {

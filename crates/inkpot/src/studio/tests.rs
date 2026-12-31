@@ -3642,3 +3642,285 @@ fn studio_spec_flags_health_and_telemetry_display() {
     }
     assert!(screen.contains("41.8 tok/s (3.8×)"), "{screen}");
 }
+
+#[test]
+fn char_delete_inactive_removes_disk_and_switcher_keeps_active() {
+    let dir = tmp_dir("char-delete-inactive");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "alpha", "Alpha Sage");
+    write_test_char_dir(&chars_dir, "beta", "Beta Tinker");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    let alpha_idx = app.models.iter().position(|m| m.id == "alpha").unwrap();
+    app.select_character_idx(alpha_idx);
+    app.turns.push(super::app::ChatTurn {
+        role: "user".into(),
+        speaker: "you".into(),
+        thinking: String::new(),
+        thinking_tokens: 0,
+        content: "Keep Alpha alive".into(),
+        pinned: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        badge: None,
+        is_error: false,
+    });
+    // Seed saved thread & agent history for beta so we verify both are removed.
+    app.char_threads
+        .insert("beta".into(), vec![super::app::Thread::new(99, "Beta chat")]);
+    app.active_thread_idx.insert("beta".into(), 0);
+    app.agent_histories.insert(
+        "beta".into(),
+        super::app::AgentThreadState {
+            turns: vec![super::char_agent::AgentTurn::user("Sculpt beta")],
+            ..Default::default()
+        },
+    );
+    app.health_characters = vec!["alpha".into(), "beta".into()];
+
+    // Open Character Switcher, highlight "beta", press 'd'.
+    app.open_char_switcher_modal();
+    let beta_row = match &app.modal {
+        Some(Modal::CharSwitcher(cs)) => cs
+            .rows
+            .iter()
+            .position(|r| matches!(r, super::app::CharSwitcherRow::Model(mi) if app.models[*mi].id == "beta"))
+            .unwrap(),
+        other => panic!("expected CharSwitcher, got {other:?}"),
+    };
+    if let Some(Modal::CharSwitcher(ref mut cs)) = app.modal {
+        cs.cursor = beta_row;
+    }
+    let buf_sw = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+    let mut screen_sw = String::new();
+    for y in 0..DUMP_ROWS {
+        for x in 0..DUMP_COLS {
+            screen_sw.push_str(buf_sw[(x, y)].symbol());
+        }
+        screen_sw.push('\n');
+    }
+    assert!(screen_sw.contains("[d] Delete"), "{screen_sw}");
+
+    app.on_key(key(KeyCode::Char('d')));
+    match &app.modal {
+        Some(Modal::ConfirmDeleteCharacter { id, name }) => {
+            assert_eq!(id, "beta");
+            assert_eq!(name, "Beta Tinker");
+        }
+        other => panic!("expected ConfirmDeleteCharacter, got {other:?}"),
+    }
+
+    // Verify confirm modal copy & clickable confirm hit rect.
+    let buf = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+    let mut screen = String::new();
+    for y in 0..DUMP_ROWS {
+        for x in 0..DUMP_COLS {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("Delete character 'Beta Tinker' (beta)?"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Removes beta/ from characters directory on disk."),
+        "{screen}"
+    );
+    assert!(screen.contains("[y] Delete"), "{screen}");
+    assert!(screen.contains("[Esc] Cancel"), "{screen}");
+    assert!(
+        app.hits
+            .modal_hits
+            .iter()
+            .any(|(_, a)| matches!(a, super::app::ModalAction::ConfirmDeleteChar))
+    );
+
+    // Confirm with 'y'.
+    app.on_key(key(KeyCode::Char('y')));
+    assert!(app.modal.is_none());
+    assert!(!chars_dir.join("beta").exists(), "beta dir must be deleted");
+    assert!(chars_dir.join("alpha").is_dir(), "alpha dir must stay intact");
+    assert_eq!(app.active_character_id(), "alpha");
+    assert_eq!(app.spec.id, "alpha");
+    assert_eq!(app.turns.len(), 1);
+    assert_eq!(app.turns[0].content, "Keep Alpha alive");
+    assert!(!app.models.iter().any(|m| m.id == "beta"));
+    assert!(!app.health_characters.iter().any(|c| c == "beta"));
+    assert!(!app.char_threads.contains_key("beta"));
+    assert!(!app.active_thread_idx.contains_key("beta"));
+    assert!(!app.agent_histories.contains_key("beta"));
+    assert_eq!(app.status_msg.as_deref(), Some("Deleted 'beta'"));
+
+    // Reopen switcher: beta must be gone.
+    app.open_char_switcher_modal();
+    if let Some(Modal::CharSwitcher(cs)) = &app.modal {
+        assert!(!cs.rows.iter().any(|r| {
+            matches!(r, super::app::CharSwitcherRow::Model(mi) if app.models[*mi].id == "beta")
+        }));
+    } else {
+        panic!("expected CharSwitcher");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn char_delete_active_switches_cleanly_and_cleans_histories() {
+    let dir = tmp_dir("char-delete-active");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "alpha", "Alpha Sage");
+    write_test_char_dir(&chars_dir, "beta", "Beta Tinker");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    // Put a message on beta first, then switch to alpha and put messages there.
+    let beta_idx = app.models.iter().position(|m| m.id == "beta").unwrap();
+    app.select_character_idx(beta_idx);
+    app.turns.push(super::app::ChatTurn {
+        role: "user".into(),
+        speaker: "you".into(),
+        thinking: String::new(),
+        thinking_tokens: 0,
+        content: "Beta survivor thread".into(),
+        pinned: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        badge: None,
+        is_error: false,
+    });
+    let alpha_idx = app.models.iter().position(|m| m.id == "alpha").unwrap();
+    app.select_character_idx(alpha_idx);
+    app.turns.push(super::app::ChatTurn {
+        role: "user".into(),
+        speaker: "you".into(),
+        thinking: String::new(),
+        thinking_tokens: 0,
+        content: "Alpha doomed thread".into(),
+        pinned: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        badge: None,
+        is_error: false,
+    });
+    app.agent_turns
+        .push(super::char_agent::AgentTurn::user("Sculpt alpha"));
+
+    // Open switcher (cursor starts on active character "alpha"), press Delete key, confirm 'y'.
+    app.open_char_switcher_modal();
+    app.on_key(key(KeyCode::Delete));
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::ConfirmDeleteCharacter { id, .. }) if id == "alpha"
+    ));
+    app.on_key(key(KeyCode::Char('y')));
+
+    assert!(app.modal.is_none());
+    assert!(!chars_dir.join("alpha").exists());
+    assert!(chars_dir.join("beta").is_dir());
+    assert!(!app.char_threads.contains_key("alpha"));
+    assert!(!app.active_thread_idx.contains_key("alpha"));
+    assert!(!app.agent_histories.contains_key("alpha"));
+    assert_eq!(app.active_character_id(), "beta");
+    assert_eq!(app.spec.id, "beta");
+    assert_eq!(app.loaded_char_id.as_deref(), Some("beta"));
+    assert_eq!(app.active_thread_char_id, "beta");
+    assert_eq!(app.agent_history_char_id, "beta");
+    assert_eq!(app.turns.len(), 1);
+    assert_eq!(app.turns[0].content, "Beta survivor thread");
+    assert_eq!(app.status_msg.as_deref(), Some("Deleted 'alpha'"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn char_delete_last_character_falls_back_to_base_without_panicking() {
+    let dir = tmp_dir("char-delete-last");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "solo", "Solo Wanderer");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    assert_eq!(app.active_character_id(), "solo");
+    assert_eq!(app.loaded_char_id.as_deref(), Some("solo"));
+
+    app.open_char_switcher_modal();
+    app.on_key(key(KeyCode::Char('d')));
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::ConfirmDeleteCharacter { id, .. }) if id == "solo"
+    ));
+    app.on_key(key(KeyCode::Char('y')));
+
+    assert!(app.modal.is_none());
+    assert!(!chars_dir.join("solo").exists());
+    assert_eq!(app.active_character_id(), app.base_model_id);
+    assert_eq!(app.loaded_char_id, None);
+    assert!(app.active_model().is_some_and(|m| m.is_base));
+    assert_eq!(app.active_thread_char_id, app.base_model_id);
+    assert_eq!(app.agent_history_char_id, app.base_model_id);
+    assert_eq!(app.status_msg.as_deref(), Some("Deleted 'solo'"));
+
+    // Rendering both flows must work cleanly with zero custom characters remaining.
+    let _ = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+    app.switch_flow(TopFlow::Character);
+    let _ = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn char_delete_refuses_stock_base_model() {
+    let dir = tmp_dir("char-delete-base");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "maren", "Captain Maren");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    app.open_char_switcher_modal();
+    let base_row = match &app.modal {
+        Some(Modal::CharSwitcher(cs)) => cs
+            .rows
+            .iter()
+            .position(|r| matches!(r, super::app::CharSwitcherRow::Model(mi) if app.models[*mi].is_base))
+            .unwrap(),
+        other => panic!("expected CharSwitcher, got {other:?}"),
+    };
+    if let Some(Modal::CharSwitcher(ref mut cs)) = app.modal {
+        cs.cursor = base_row;
+    }
+
+    app.on_key(key(KeyCode::Char('d')));
+    assert!(
+        matches!(app.modal, Some(Modal::CharSwitcher(_))),
+        "base delete refusal must NOT open ConfirmDeleteCharacter"
+    );
+    assert_eq!(
+        app.status_msg.as_deref(),
+        Some("Cannot delete the stock base model")
+    );
+    assert!(app.models.iter().any(|m| m.is_base));
+    assert!(chars_dir.join("maren").is_dir());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn char_delete_cancel_with_esc_leaves_disk_untouched() {
+    let dir = tmp_dir("char-delete-cancel");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "maren", "Captain Maren");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    app.open_char_switcher_modal();
+    app.on_key(key(KeyCode::Char('d')));
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::ConfirmDeleteCharacter { id, .. }) if id == "maren"
+    ));
+
+    app.on_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    assert!(chars_dir.join("maren").is_dir());
+    assert_eq!(app.active_character_id(), "maren");
+    assert!(app.models.iter().any(|m| m.id == "maren"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
