@@ -79,6 +79,11 @@ impl Verifier {
     pub fn bytes(&self) -> usize {
         self.rows.arena.length() + self.rows.ints.length() + self.regs.length() + self.snap.length()
     }
+
+    /// Clear any outstanding uncommitted verify state (used if host-side verification aborts on error).
+    pub fn abort(&self) {
+        self.last.set(None);
+    }
 }
 
 impl Engine<'_> {

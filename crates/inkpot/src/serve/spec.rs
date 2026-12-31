@@ -31,6 +31,7 @@ pub fn splitmix64_token(seed: u64, v: u32) -> u64 {
 /// float32 uniform `u in (0, 1)`:
 /// - `bits = 0`         -> `u = 2^-24` (`0x3380_0000`)
 /// - `bits = 8_388_607` -> `u = 1.0 - 2^-24` (`0x3f7f_ffff`)
+///
 /// Both extreme endpoints stay strictly inside `(0, 1)` in IEEE-754 float32 so `-ln(-ln(u))`
 /// is always strictly finite.
 #[inline]
@@ -1123,7 +1124,7 @@ mod tests {
         for _ in 0..n_draws {
             let seed = rng.next_u64();
             let (id, q) = gumbel_max_sample_cpu(&logits, inv_t, seed);
-            assert!(q.is_finite() && q >= 0.0 && q <= 1.0001);
+            assert!(q.is_finite() && (0.0..=1.0001).contains(&q));
             assert!(
                 (q as f64 - expected[id as usize]).abs() < 1e-5,
                 "q mismatch for id {id}: {q} vs {}",
@@ -1187,7 +1188,8 @@ mod tests {
         let draft_logits_good = [0.1f32, 1.5, 1.3, -0.2, 2.1, 0.8, -1.0, 2.0, 0.2, 1.2];
         let draft_logits_adv = [2.5f32, -1.0, 0.5, 2.2, -0.8, 1.9, 1.5, -1.2, 2.0, -0.5];
 
-        let configs: Vec<(&str, &[f32], Params, &[u32], Option<&[u32]>)> = vec![
+        type SpecCase<'a> = (&'a str, &'a [f32], Params, &'a [u32], Option<&'a [u32]>);
+        let configs: Vec<SpecCase<'_>> = vec![
             ("T=0.5 f32", &draft_logits_good, Params { temperature: 0.5, top_p: 1.0, top_k: 0, f32_sampler: true }, &[], None),
             ("T=0.7 f32", &draft_logits_good, Params { temperature: 0.7, top_p: 1.0, top_k: 0, f32_sampler: true }, &[], None),
             ("T=0.7 exact", &draft_logits_good, Params::exact(0.7, 1.0, 0), &[], None),

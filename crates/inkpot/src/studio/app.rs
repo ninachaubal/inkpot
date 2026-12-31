@@ -383,6 +383,7 @@ impl Thread {
 pub struct Telemetry {
     pub cartridge_mb: f64,
     pub tok_per_sec: f64,
+    pub spec_tpc: Option<f64>,
     pub kv_tokens: usize,
     pub drift: f64,
     pub slop_pct: u32,
@@ -393,6 +394,7 @@ impl Default for Telemetry {
         Self {
             cartridge_mb: 0.0,
             tok_per_sec: 0.0,
+            spec_tpc: None,
             kv_tokens: 0,
             drift: 0.0,
             slop_pct: 0,
@@ -982,6 +984,7 @@ impl App {
         app.telemetry = Telemetry {
             cartridge_mb: 5.5,
             tok_per_sec: 29.1,
+            spec_tpc: None,
             kv_tokens: 3800,
             drift: 0.02,
             slop_pct: 0,
@@ -3169,6 +3172,7 @@ impl App {
             StreamEvent::Done {
                 lane,
                 tok_per_sec,
+                spec_tpc,
                 prompt_tokens,
                 completion_tokens,
                 reasoning_tokens,
@@ -3178,6 +3182,7 @@ impl App {
                 if let Some(tps) = tok_per_sec {
                     self.telemetry.tok_per_sec = tps;
                 }
+                self.telemetry.spec_tpc = spec_tpc;
                 if prompt_tokens + completion_tokens > 0 {
                     self.telemetry.kv_tokens = prompt_tokens + completion_tokens;
                 }

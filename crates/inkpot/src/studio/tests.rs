@@ -3231,10 +3231,12 @@ fn studio_max_ctx_default_and_explicit_override() {
 fn write_test_char_dir(chars_dir: &std::path::Path, id: &str, name: &str) {
     let d = chars_dir.join(id);
     std::fs::create_dir_all(&d).unwrap();
-    let mut sp = CharacterSpec::default();
-    sp.id = id.into();
-    sp.name = name.into();
-    sp.description = format!("Description for {name}");
+    let sp = CharacterSpec {
+        id: id.into(),
+        name: name.into(),
+        description: format!("Description for {name}"),
+        ..Default::default()
+    };
     sp.save(&d.join("spec.json")).unwrap();
     let manifest = json!({
         "id": id,
@@ -3527,4 +3529,116 @@ fn id_change_synth_guard_catches_set_identity_but_not_new_character() {
     assert_eq!(app.loaded_char_id.as_deref(), Some("brand_new_folk"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn studio_spec_flags_health_and_telemetry_display() {
+    let def = parse_args(&[]).unwrap();
+    assert!(!def.no_spec && def.mtp.is_none());
+
+    let off = parse_args(&["--no-spec".into()]).unwrap();
+    assert!(off.no_spec && off.mtp.is_none());
+
+    let explicit = parse_args(&["--mtp".into(), "/tmp/mtp.safetensors".into()]).unwrap();
+    assert!(!explicit.no_spec);
+    assert_eq!(explicit.mtp.as_deref(), Some(std::path::Path::new("/tmp/mtp.safetensors")));
+
+    assert!(parse_args(&["--no-spec".into(), "--mtp".into(), "/tmp/mtp.safetensors".into()]).is_err());
+
+    // Loopback mock serving `/health` with spec enabled and SSE `timings.spec.tokens_per_cycle`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /health ") {
+                let body = json!({
+                    "status": "ok",
+                    "backend": "metal",
+                    "model": "inkling-2-mini",
+                    "characters": [],
+                    "max_ctx": 65536,
+                    "spec": { "enabled": true, "kind": "mtp", "draft_k": 7 }
+                })
+                .to_string();
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            } else if first.starts_with("POST /v1/chat/completions ") {
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                );
+                let _ = write!(
+                    s,
+                    "data: {}\n\n",
+                    json!({"choices":[{"delta":{"content":"Ahoy!"}}]})
+                );
+                let _ = write!(
+                    s,
+                    "data: {}\n\n",
+                    json!({
+                        "choices":[{"delta":{},"finish_reason":"stop"}],
+                        "timings":{
+                            "predicted_per_second": 41.8,
+                            "spec":{"cycles":10,"drafted":70,"accepted":28,"accept_rate":0.4,"tokens_per_cycle":3.8}
+                        }
+                    })
+                );
+                let _ = write!(s, "data: [DONE]\n\n");
+            }
+        }
+    });
+
+    let client = Client::from_addr(addr);
+    let h = client.health().unwrap();
+    assert!(h.spec_enabled);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    client.stream_chat(
+        super::client::StreamLane::Single,
+        super::client::StreamChatReq {
+            model: "inkling-2-mini".into(),
+            messages: vec![super::client::ChatMsg::simple("user", "hi")],
+            knobs: std::collections::BTreeMap::new(),
+            ignore_character_system: false,
+            temperature: 0.7,
+            max_tokens: Some(16),
+            seed: None,
+            tools: Vec::new(),
+        },
+        tx,
+        cancel,
+    );
+    server.join().unwrap();
+
+    let mut seen_tpc = None;
+    for ev in rx.try_iter() {
+        if let super::client::StreamEvent::Done { spec_tpc, tok_per_sec, .. } = ev {
+            assert_eq!(tok_per_sec, Some(41.8));
+            seen_tpc = spec_tpc;
+        }
+    }
+    assert_eq!(seen_tpc, Some(3.8));
+
+    // Render Chat telemetry rail with spec_tpc active and verify compact formatting.
+    let mut app = App::demo_live_chat();
+    app.telemetry.tok_per_sec = 41.8;
+    app.telemetry.spec_tpc = Some(3.8);
+    let buf = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+    let mut screen = String::new();
+    for y in 0..DUMP_ROWS {
+        for x in 0..DUMP_COLS {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("41.8 tok/s (3.8×)"), "{screen}");
 }

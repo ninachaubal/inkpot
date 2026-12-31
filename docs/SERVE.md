@@ -21,6 +21,7 @@ Implementation lives in `crates/inkpot/src/serve/`.
 ```bash
 inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors [--port 18431] [--max-ctx <auto>] \
     [--chunk 512] [--kv half|f32] [--pack <file.inkpack> | --no-pack] [--sampler f32|exact] \
+    [--spec auto|off] [--no-spec] [--mtp <mtp.safetensors>] \
     [--ckpt <dir>] [--model-id inkling-2-mini] [--no-reuse] [--exact-resume] \
     [--idle-release <s>] [--max-lifetime <s>] [--pidfile <f>] [--record <dir>] \
     [--force-routes <routes.json>] [--abort-under 15] [--start-min 50] [--default-effort max] \
@@ -63,6 +64,16 @@ inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors [--port 18
   shapes, codec) and loaded automatically; `--no-pack` disables it, and explicit `--pack <file>`
   is fatal on validation error. If an auto-detected sibling pack fails validation, the server starts
   without it, logs a warning, and reports `"pack": null, "pack_rejected": "<reason>"` in `/health`.
+- `--spec auto|off` / `--no-spec` / `--mtp <mtp.safetensors>`: enables bundled MTP speculative
+  decoding on macOS Metal (default **`auto`**). On Instruct trunks, the server automatically detects
+  a sibling `mtp.safetensors` alongside `--ckpt` (or the model file), computes the Markov fold on
+  GPU against the active LM head (zero raw BF16 page faults under `--pack`), and runs exact greedy
+  (`temperature: 0`) or distribution-exact Leviathan rejection sampling (`temperature > 0` via
+  23-bit SplitMix64 Gumbel-Max drafting) with full character cartridge, live knob, A/B Split, and
+  multi-turn KV checkpoint support. On Base trunks or when `mtp.safetensors` is absent/corrupt in
+  `auto` mode, the server falls back cleanly to plain decode (reporting `"spec"` and
+  `"spec_rejected"` in `/health` and `timings.spec` per request). Pass `--no-spec` / `--spec off`
+  to disable, or `--mtp <path>` to require a specific file.
 - `--sampler f32|exact` (default **`f32`**): controls how *sampled* requests (`temperature > 0`)
   draw tokens. With `f32`, requests with `top_p == 1`, no `top_k`, no banned ids, and finite logits
   sample with f32 weights (`0.15 ms/token` vs `0.5 ms/token` exact; 0 of 72,000 test draws on real

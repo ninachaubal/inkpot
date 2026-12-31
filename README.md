@@ -133,6 +133,7 @@ Or attach to a running `inkpot serve` instance:
 ```bash
 # --default-effort low keeps interactive chat responsive; serve defaults to max for evals
 # --max-ctx auto-scales with physical RAM on Metal (65536 on 32 GiB Macs)
+# Bundled mtp.safetensors speculative decoding auto-enables on Instruct (--no-spec / --spec off to disable, --mtp <path> to override)
 ./target/release/inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors \
   --characters ~/.inkpot/characters --port 18431 --slots 3 --batch 2 --default-effort low
 ```

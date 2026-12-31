@@ -31,14 +31,20 @@ use super::http::{self, HttpError};
 use super::json::J;
 use super::sample::{self, Params, Rng};
 use super::sched::{self, Policy, Sched, SlotView, Tick};
+use super::spec::{
+    self, AdaptiveDraftK, DraftMode, MtpResolution, SpecMode, SpecScratch, SpecStats, VerifyDecision,
+};
 use super::state::{Checkpoint, Layout, Op, Resume, Store, VisitLayout};
 use super::template::ChatTemplate;
 use super::tokenizer::Tokenizer;
-use crate::gpu::engine::{Engine, KvFormat, Session};
+use crate::gpu::engine::{Engine, KvFormat, Session, TapsRing};
+use crate::gpu::mtp::{Fold as MtpFold, MtpModel, MtpSlotState, Opts as MtpOpts, Store as MtpStore};
 use crate::gpu::prefill::Prefill;
+use crate::gpu::verify::Verifier;
 use crate::meter::Meter;
 use crate::metal;
 use crate::reference::config::TextConfig;
+use crate::reference::draft::DraftConfig;
 use crate::reference::weights::Weights;
 use crate::routes::{RouteMap, Routes};
 use crate::safetensors::SafeTensors;
@@ -47,6 +53,7 @@ const USAGE: &str = "\
 usage: inkpot serve <model.safetensors> [--ckpt <dir>] [--port 18431] [--max-ctx <auto>] [--chunk 512] [--kv half] [--pack <f>]
                     [--model-id inkling-2-mini] [--no-reuse] [--exact-resume] [--idle-release <s>] [--max-lifetime <s>]
                     [--pidfile <f>] [--record <dir>] [--abort-under 15] [--start-min 50] [--no-pack] [--sampler f32|exact]
+                    [--spec auto|off] [--no-spec] [--mtp <mtp.safetensors>]
                     [--slots 1] [--batch <slots>] [--mix-chunk 256] [--prefill-share 0.5] [--one-row-steps]
                     [--default-effort max] [--trunk auto|instruct|base]
                     [--edit <spec.json>] [--cartridge <dir>] [--characters <dir>]
@@ -85,6 +92,8 @@ usage: inkpot serve <model.safetensors> [--ckpt <dir>] [--port 18431] [--max-ctx
   --edit <spec.json>: replacement tensors at load (reference/edit.rs; gate deletions are refused:
   serve a derived file from `inkpot edit-file`, with --ckpt and --pack of the original); /health
   and every response's timings then carry `edit`. Without it nothing changes.
+  --spec auto|off / --no-spec / --mtp <path>: bundled MTP speculative decoding on Metal (default
+  auto: loads mtp.safetensors beside the checkpoint on Instruct trunks, falls back cleanly if absent).
 ";
 
 pub struct Args {
@@ -127,6 +136,9 @@ pub struct Args {
     pub cartridge: Option<PathBuf>,
     pub characters: Option<PathBuf>,
     pub f32_sampler: bool,
+    /// Bundled MTP speculative decoding mode (`auto` | `off`) and optional explicit `mtp.safetensors` path.
+    pub spec: SpecMode,
+    pub mtp: Option<PathBuf>,
     /// Suppress per-request stderr logs (used when hosted in-process by `inkpot studio`).
     pub quiet: bool,
 }
@@ -145,7 +157,7 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         print!("{USAGE}");
         return Ok(true);
     }
-    let mut f = Flags::parse(args, &["no-reuse", "exact-resume", "no-pack", "one-row-steps"])?;
+    let mut f = Flags::parse(args, &["no-reuse", "exact-resume", "no-pack", "one-row-steps", "no-spec"])?;
     let model = match f.positional.as_slice() {
         [p] => PathBuf::from(p),
         _ => return Err(format!("serve takes one safetensors file\n{USAGE}")),
@@ -186,6 +198,19 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
             Some("exact") => false,
             Some(s) => return Err(format!("--sampler takes f32 or exact, not {s:?}")),
         },
+        spec: {
+            let no_spec = f.switch("no-spec");
+            let spec_flag = f.take("spec");
+            match (no_spec, spec_flag.as_deref()) {
+                (true, Some(s)) if SpecMode::parse(s)? == SpecMode::Auto => {
+                    return Err("--spec auto and --no-spec together".into());
+                }
+                (true, _) => SpecMode::Off,
+                (false, Some(s)) => SpecMode::parse(s)?,
+                (false, None) => SpecMode::Auto,
+            }
+        },
+        mtp: f.take("mtp").map(PathBuf::from),
         quiet: false,
     };
     a.batch = f.num("batch")?.unwrap_or(a.slots);
@@ -193,6 +218,9 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
     Trunk::validate_flag(&a.trunk)?;
     if a.no_pack && a.pack.is_some() {
         return Err("--pack and --no-pack together".into());
+    }
+    if a.spec == SpecMode::Off && a.mtp.is_some() {
+        return Err("--mtp and --no-spec / --spec off together".into());
     }
     if a.port < 1024 || a.max_ctx < 16 || a.chunk == 0 {
         return Err("--port must be at least 1024, --max-ctx at least 16 and --chunk at least 1".into());
@@ -226,10 +254,11 @@ fn layout_of(s: &Session) -> Layout {
     }
 }
 
-/// One slot (B1): a session, allocated on first use (slot 0 at load), the bookkeeping of what it holds
-/// (`Store`), and when it was last given a request.
+/// One slot: a session, allocated on first use (slot 0 at load), its optional per-slot MTP context
+/// store, the bookkeeping of what it holds (`Store`), and when it was last given a request.
 struct Slot {
     sess: Option<Session>,
+    mtp: Option<MtpSlotState>,
     store: Store,
     busy: bool,
     /// The admission counter at its last request (0: never), and when.
@@ -257,13 +286,25 @@ struct Backend<'a> {
     pack: Option<&'a crate::pack::Pack>,
     /// --force-routes: set on every session.
     forced: RouteMap,
-    /// B1 stage B: the B-row step's buffers (--slots >= 2, unless --one-row-steps), and where `logits`
-    /// reads from (`Arena`, `Prefill`, `Row(k)`, or `Checkpoint(slot)`).
+    /// B-row step buffers when MTP verifier is not present (`--slots >= 2`, unless `--one-row-steps`).
+    /// When `verifier` is present, `step_rows` reuses `&verifier.rows` directly.
     rows: Option<crate::gpu::rows::Rows>,
+    /// Bundled MTP speculative drafter source (borrowed from worker stack for `--idle-release` rewrap).
+    mtp_src: Option<(&'a std::path::Path, &'a SafeTensors, DraftConfig)>,
+    /// Shared MTP drafter weights, fold, pipelines, and scratch arena (dropped on idle release).
+    mtp: Option<MtpModel>,
+    /// Multi-row verifier (`nmax = 8`, `a2`); also reused by `step_rows` when present.
+    verifier: Option<Verifier>,
+    /// Shared `chunk.max(8)`-row prefill taps ring swapped onto the active slot during `chunk()`.
+    prefill_taps: Option<TapsRing>,
+    /// Reusable CPU scratch for Leviathan sampled speculative verification.
+    spec_scratch: SpecScratch,
+    /// Reason an auto-probed `mtp.safetensors` failed to load (surfaced in `/health`).
+    spec_rejected: Option<String>,
     logits_src: LogitsSrc,
-    /// A1: the edit's record (--edit), copied into every response's timings.
+    /// Replacement tensors record (`--edit`), copied into every response's timings.
     edit: Option<Value>,
-    /// P1: GPU-uploaded character cartridges (re-uploaded on wrap after idle release).
+    /// GPU-uploaded character cartridges (re-uploaded on wrap after idle release).
     gpu_reg: Option<crate::gpu::cartridge::GpuRegistry>,
 }
 
@@ -297,20 +338,121 @@ enum GenError {
 
 impl<'a> Backend<'a> {
     #[allow(clippy::too_many_arguments)]
-    fn new(st: &'a SafeTensors, rw: Weights<'a>, max_ctx: usize, chunk: usize, kv: KvFormat, reuse: bool, slots: usize, pack: Option<&'a crate::pack::Pack>, reg: &crate::cartridge::Registry) -> Result<Backend<'a>, String> {
+    fn new(
+        st: &'a SafeTensors,
+        rw: Weights<'a>,
+        max_ctx: usize,
+        chunk: usize,
+        kv: KvFormat,
+        reuse: bool,
+        slots: usize,
+        pack: Option<&'a crate::pack::Pack>,
+        reg: &crate::cartridge::Registry,
+        mtp_src: Option<(&'a std::path::Path, &'a SafeTensors, DraftConfig)>,
+        mtp_fatal: bool,
+    ) -> Result<Backend<'a>, String> {
         let eng = Engine::with_pack(st, &rw, kv, pack)?;
         let gpu_reg = if reg.is_empty() { None } else { Some(crate::gpu::cartridge::GpuRegistry::upload(&eng.gpu, reg)?) };
-        let mut pf = eng.prefiller(chunk.min(max_ctx), 1)?;
+        let eff_chunk = chunk.min(max_ctx);
+        let mut pf = eng.prefiller(eff_chunk, 1)?;
         pf.head_gemv = true;
-        let sess = eng.session(max_ctx)?;
+
+        let mtp_store = if kv == KvFormat::Half { MtpStore::Half } else { MtpStore::F32 };
+        let mut active_mtp_src = mtp_src;
+        let mut mtp: Option<MtpModel> = None;
+        let mut verifier: Option<Verifier> = None;
+        let mut prefill_taps: Option<TapsRing> = None;
+        let mut spec_rejected: Option<String> = None;
+
+        if let Some((path, dst, cfg)) = active_mtp_src.clone() {
+            let opts = MtpOpts::for_server(&cfg, mtp_store, MtpFold::Bf16, max_ctx, eff_chunk);
+            match MtpModel::load_gpu(&eng, dst, cfg, opts)
+                .and_then(|m| Ok((m, eng.verifier(8, "a2")?, eng.taps_ring(eff_chunk.max(8))?)))
+            {
+                Ok((m, v, pt)) => {
+                    mtp = Some(m);
+                    verifier = Some(v);
+                    prefill_taps = Some(pt);
+                }
+                Err(e) => {
+                    if mtp_fatal {
+                        return Err(format!("--mtp {}: {e}", path.display()));
+                    }
+                    spec_rejected = Some(format!("{}: {e}", path.display()));
+                    active_mtp_src = None;
+                }
+            }
+        }
+
+        let (sess, slot0_mtp) = if let Some(ref m) = mtp {
+            let mut s = eng.session_verify(max_ctx, 8)?;
+            eng.taps_on(&mut s, 8)?;
+            let ms = m.alloc_slot(&eng)?;
+            (s, Some(ms))
+        } else {
+            (eng.session(max_ctx)?, None)
+        };
         let layout = layout_of(&sess);
         let kv_len = layout.visits.iter().map(|v| v.v + v.cap * v.kvd).max().unwrap_or(0) * layout.kv_elem;
         let conv_len = layout.visits.iter().flat_map(|v| (0..4).map(move |j| v.conv_at[j] + 6 * v.conv_c[j])).max().unwrap_or(0);
         let msl_compile_s = eng.msl_compile_s;
         let top_k = eng.cfg.top_k;
-        let mut first = Some(sess);
-        let slots = (0..slots.max(1)).map(|_| Slot { sess: first.take(), store: Store::new(reuse), busy: false, last_used: 0, last_used_at: None }).collect();
-        Ok(Backend { st, rw, eng: Some((eng, pf)), chunk: chunk.min(max_ctx), kv, max_ctx, slots, recent: 0, layout, kv_len, conv_len, msl_compile_s, top_k, pack, forced: RouteMap::new(), rows: None, logits_src: LogitsSrc::Arena, edit: None, gpu_reg })
+        let mut first_sess = Some(sess);
+        let mut first_mtp = slot0_mtp;
+        let slots = (0..slots.max(1))
+            .map(|_| Slot {
+                sess: first_sess.take(),
+                mtp: first_mtp.take(),
+                store: Store::new(reuse),
+                busy: false,
+                last_used: 0,
+                last_used_at: None,
+            })
+            .collect();
+        Ok(Backend {
+            st,
+            rw,
+            eng: Some((eng, pf)),
+            chunk: eff_chunk,
+            kv,
+            max_ctx,
+            slots,
+            recent: 0,
+            layout,
+            kv_len,
+            conv_len,
+            msl_compile_s,
+            top_k,
+            pack,
+            forced: RouteMap::new(),
+            rows: None,
+            mtp_src: active_mtp_src,
+            mtp,
+            verifier,
+            prefill_taps,
+            spec_scratch: SpecScratch::default(),
+            spec_rejected,
+            logits_src: LogitsSrc::Arena,
+            edit: None,
+            gpu_reg,
+        })
+    }
+
+    fn active_rows(&self) -> Option<&crate::gpu::rows::Rows> {
+        self.verifier.as_ref().map(|v| &v.rows).or(self.rows.as_ref())
+    }
+
+    fn spec_health_json(&self) -> Option<Value> {
+        let (path, _, _) = self.mtp_src.as_ref()?;
+        let m = self.mtp.as_ref();
+        Some(json!({
+            "enabled": true,
+            "kind": "mtp",
+            "path": path.display().to_string(),
+            "draft_k": m.map_or(7, |x| x.cfg.k()),
+            "model_bytes": m.map_or(0, |x| x.model_bytes()),
+            "slot_bytes": m.map_or(0, |x| x.slot_bytes()),
+        }))
     }
 
     /// The prefill arena's bytes.
@@ -333,6 +475,13 @@ impl<'a> Backend<'a> {
         let gpu_reg = if reg.is_empty() { None } else { Some(crate::gpu::cartridge::GpuRegistry::upload(&e.gpu, reg)?) };
         let mut pf = e.prefiller(self.chunk, 1)?;
         pf.head_gemv = true;
+        if let Some((_, dst, ref cfg)) = self.mtp_src {
+            let mtp_store = if self.kv == KvFormat::Half { MtpStore::Half } else { MtpStore::F32 };
+            let opts = MtpOpts::for_server(cfg, mtp_store, MtpFold::Bf16, self.max_ctx, self.chunk);
+            self.mtp = Some(MtpModel::load_gpu(&e, dst, cfg.clone(), opts)?);
+            self.verifier = Some(e.verifier(8, "a2")?);
+            self.prefill_taps = Some(e.taps_ring(self.chunk.max(8))?);
+        }
         self.msl_compile_s = e.msl_compile_s;
         self.gpu_reg = gpu_reg;
         self.eng = Some((e, pf));
@@ -342,6 +491,9 @@ impl<'a> Backend<'a> {
     fn release(&mut self) {
         self.eng = None;
         self.gpu_reg = None;
+        self.mtp = None;
+        self.verifier = None;
+        self.prefill_taps = None;
     }
 
     /// The idle slot a prompt goes to (`sched::choose`, matching `variant_key` and `variant_id`),
@@ -355,9 +507,17 @@ impl<'a> Backend<'a> {
     fn allocate(&mut self, i: usize) -> Result<(), String> {
         if self.slots[i].sess.is_none() {
             let (eng, _) = self.eng.as_ref().expect("the weights are wrapped before a job runs");
-            let mut s = eng.session(self.max_ctx)?;
-            s.forced = self.forced.clone();
-            self.slots[i].sess = Some(s);
+            if let Some(ref m) = self.mtp {
+                let mut s = eng.session_verify(self.max_ctx, 8)?;
+                eng.taps_on(&mut s, 8)?;
+                s.forced = self.forced.clone();
+                self.slots[i].sess = Some(s);
+                self.slots[i].mtp = Some(m.alloc_slot(eng)?);
+            } else {
+                let mut s = eng.session(self.max_ctx)?;
+                s.forced = self.forced.clone();
+                self.slots[i].sess = Some(s);
+            }
         }
         Ok(())
     }
@@ -366,8 +526,8 @@ impl<'a> Backend<'a> {
         self.slots[i].sess.as_ref().expect("an admitted slot's session is allocated")
     }
 
-    /// Where slot i's state lets the prompt start (`Store::begin`), with its session brought there.
-    fn begin(&mut self, i: usize, prompt: &[u32], variant_key: u64, variant_id: &crate::cartridge::VariantId) -> (usize, Resume) {
+    /// Where slot i's state lets the prompt start (`Store::begin`), with its session and MTP state brought there.
+    fn begin(&mut self, i: usize, prompt: &[u32], variant_key: u64, variant_id: &crate::cartridge::VariantId) -> (usize, Resume, bool) {
         let (layout, kv_len, conv_len) = (&self.layout, self.kv_len, self.conv_len);
         let slot = &mut self.slots[i];
         let sess = slot.sess.as_mut().expect("an admitted slot's session is allocated");
@@ -382,7 +542,8 @@ impl<'a> Backend<'a> {
             Resume::Extend | Resume::Back1 => {}
         }
         sess.pos = at;
-        (at, how)
+        let spec_synced = slot.mtp.as_mut().is_some_and(|ms| ms.sync_resume(at, how));
+        (at, how, spec_synced)
     }
 
     /// At `Op::Checkpoint(x)`: slot i's checkpoint (including `x - 1`'s logits & argmax), if wanted.
@@ -395,6 +556,12 @@ impl<'a> Backend<'a> {
         let sess = slot.sess.as_ref().expect("an admitted slot's session is allocated");
         let conv = metal::buffer_slice::<f32>(&sess.conv, self.conv_len);
         slot.store.ckpt = Some(Checkpoint::take_with_head(&self.layout, conv, x, logits, argmax));
+        if let (Some((eng, _)), Some(mtp), Some(ms)) = (self.eng.as_ref(), self.mtp.as_mut(), slot.mtp.as_mut()) {
+            let _ = mtp.flush_slot(eng, ms);
+            if ms.ctx_hi() == x {
+                let _ = ms.set_checkpoint(x);
+            }
+        }
     }
 
     /// The checkpoint's saves for positions pos..pos + n of slot i's session, before they run.
@@ -416,14 +583,28 @@ impl<'a> Backend<'a> {
         let (eng, _) = self.eng.as_ref().expect("the weights are wrapped before a job runs");
         let slot = &mut self.slots[i];
         let sess = slot.sess.as_mut().expect("an admitted slot's session is allocated");
-        let st = eng.step_with_adapter(sess, tok, head, false, adapter).map_err(|e| {
-            // The session's state is unknown after a failed step: start the next request cold.
-            slot.store.forget();
-            GenError::Engine(e)
-        })?;
+        let st = match eng.step_with_adapter(sess, tok, head, false, adapter) {
+            Ok(st) => st,
+            Err(e) => {
+                // The session's state is unknown after a failed step: start the next request cold.
+                slot.store.forget();
+                if let Some(ms) = slot.mtp.as_mut() {
+                    ms.reset();
+                }
+                return Err(GenError::Engine(e));
+            }
+        };
+        let p0 = sess.pos - 1;
         if let Some(r) = routes {
             for vi in 0..eng.plan.visits.len() {
-                r.record(vi, sess.pos - 1, &eng.chosen(vi));
+                r.record(vi, p0, &eng.chosen(vi));
+            }
+        }
+        if let Some(ms) = slot.mtp.as_mut() {
+            if ms.hi() == p0 {
+                if let Ok(taps) = sess.taps_rows(p0, 1) {
+                    let _ = ms.stage(p0, &taps);
+                }
             }
         }
         slot.store.ran(&[tok]);
@@ -438,16 +619,47 @@ impl<'a> Backend<'a> {
         let (eng, pf) = self.eng.as_ref().expect("the weights are wrapped before a job runs");
         let slot = &mut self.slots[i];
         let sess = slot.sess.as_mut().expect("an admitted slot's session is allocated");
+        // Temporarily attach the shared 512-row prefill taps ring (restoring the slot's 8-row ring after).
+        let swapped = if let Some(pf_ring) = self.prefill_taps.take() {
+            let prev = sess.taps.replace(pf_ring);
+            Some(prev)
+        } else {
+            None
+        };
         let hr = head.then(|| (toks.len() - 1)..toks.len());
-        let st = eng.prefill_with_adapter(pf, sess, toks, hr, false, adapter).map_err(|e| {
-            slot.store.forget();
-            GenError::Engine(e)
-        })?;
+        let res = eng.prefill_with_adapter(pf, sess, toks, hr, false, adapter);
+        let taps_out = if res.is_ok() && slot.mtp.is_some() {
+            let p0 = sess.pos - toks.len();
+            sess.taps_rows(p0, toks.len()).ok().map(|t| (p0, t))
+        } else {
+            None
+        };
+        if let Some(prev) = swapped {
+            self.prefill_taps = sess.taps.take();
+            sess.taps = prev;
+        }
+        let st = match res {
+            Ok(st) => st,
+            Err(e) => {
+                slot.store.forget();
+                if let Some(ms) = slot.mtp.as_mut() {
+                    ms.reset();
+                }
+                return Err(GenError::Engine(e));
+            }
+        };
         if let Some(r) = routes {
             let p0 = sess.pos - toks.len();
             for j in 0..toks.len() {
                 for vi in 0..eng.plan.visits.len() {
                     r.record(vi, p0 + j, &eng.pf_chosen(pf, vi, j));
+                }
+            }
+        }
+        if let (Some((p0, taps)), Some(mtp), Some(ms)) = (taps_out, self.mtp.as_mut(), slot.mtp.as_mut()) {
+            if ms.hi() == p0 {
+                if ms.stage(p0, &taps).is_ok() {
+                    let _ = mtp.flush_slot(eng, ms);
                 }
             }
         }
@@ -463,21 +675,20 @@ impl<'a> Backend<'a> {
         match self.logits_src {
             LogitsSrc::Arena => eng.logits(),
             LogitsSrc::Prefill => eng.pf_logits(pf, 0),
-            LogitsSrc::Row(k) => self.rows.as_ref().unwrap().logits(eng, k),
+            LogitsSrc::Row(k) => self.active_rows().unwrap().logits(eng, k),
             LogitsSrc::Checkpoint(i) => &self.slots[i].store.ckpt.as_ref().unwrap().logits,
         }
     }
 
-    /// B1 stage B: one B-row decode step of these slots' sessions with these tokens (`Engine::step_rows`):
-    /// each row the same computation as its one-row step. The checkpoints' saves first, as `step`. Each row's
-    /// argmax; its logits and experts stay in the rows' buffers until the next step (`logits` with `row`,
-    /// `rows_chosen`).
+    /// One B-row decode step of these slots' sessions with these tokens (`Engine::step_rows`):
+    /// each row the same computation as its one-row step. Also stages each slot's 1 tap row into
+    /// its `MtpSlotState` so MTP stays warm when the batch returns to solo decode.
     fn step_rows(&mut self, slots: &[usize], toks: &[u32], adapter: Option<&crate::gpu::cartridge::GpuActiveAdapter>) -> Result<Vec<u32>, String> {
         for &i in slots {
             self.save_rows(i, 1);
         }
         let (eng, _) = self.eng.as_ref().expect("the weights are wrapped before a job runs");
-        let rows = self.rows.as_ref().expect("the B-row buffers");
+        let rows = self.verifier.as_ref().map(|v| &v.rows).or(self.rows.as_ref()).expect("the B-row buffers");
         let mut by: Vec<Option<&mut Slot>> = self.slots.iter_mut().map(Some).collect();
         let mut picked: Vec<&mut Slot> = slots.iter().map(|&i| by[i].take().expect("distinct slots")).collect();
         let r = {
@@ -488,6 +699,14 @@ impl<'a> Backend<'a> {
             Ok((_, am)) => {
                 for (s, &t) in picked.iter_mut().zip(toks) {
                     s.store.ran(&[t]);
+                    if let (Some(sess), Some(ms)) = (s.sess.as_ref(), s.mtp.as_mut()) {
+                        let p0 = sess.pos - 1;
+                        if ms.hi() == p0 {
+                            if let Ok(taps) = sess.taps_rows(p0, 1) {
+                                let _ = ms.stage(p0, &taps);
+                            }
+                        }
+                    }
                 }
                 Ok(am.iter().map(|a| a.expect("the head ran").0).collect())
             }
@@ -495,6 +714,9 @@ impl<'a> Backend<'a> {
                 // The sessions' state is unknown after a failed step: their next requests start cold.
                 for s in picked.iter_mut() {
                     s.store.forget();
+                    if let Some(ms) = s.mtp.as_mut() {
+                        ms.reset();
+                    }
                 }
                 Err(e)
             }
@@ -503,7 +725,7 @@ impl<'a> Backend<'a> {
 
     /// The experts row k chose at visit `vi` in the last B-row step.
     fn rows_chosen(&self, k: usize, vi: usize) -> Vec<usize> {
-        self.rows.as_ref().unwrap().chosen(&self.eng.as_ref().unwrap().0, k, vi)
+        self.active_rows().unwrap().chosen(&self.eng.as_ref().unwrap().0, k, vi)
     }
 }
 
@@ -549,10 +771,13 @@ struct Status {
     wrapped: bool,
     map: (usize, usize),
     pack_map: (usize, usize),
-    /// The pack in use, and why a pack found beside the model was not (M3, I1).
+    /// The pack in use, and why a pack found beside the model was not.
     pack: Option<String>,
     pack_rejected: Option<String>,
-    /// A1: the edit's record (--edit).
+    /// Bundled MTP speculative decoding status and rejection reason (if auto-probe failed).
+    spec: Option<Value>,
+    spec_rejected: Option<String>,
+    /// Replacement tensors record (`--edit`).
     edit: Option<Value>,
     tokens: usize,
     ckpt: Option<(usize, usize, usize)>,
@@ -658,10 +883,14 @@ struct Stream {
     batch_steps: usize,
     /// The chunk cap used while others decoded, if it was.
     mix_chunk: Option<usize>,
-    /// P1: active GPU low-rank adapter and its weight variant identity for this stream.
+    /// Active GPU low-rank adapter and its weight variant identity for this stream.
     variant_key: u64,
     variant_id: crate::cartridge::VariantId,
     adapter: Option<crate::gpu::cartridge::GpuActiveAdapter>,
+    /// Speculative decoding state for this stream.
+    spec_synced: bool,
+    adaptive_k: AdaptiveDraftK,
+    spec_stats: SpecStats,
 }
 
 impl Stream {
@@ -695,7 +924,7 @@ impl Stream {
         };
         let variant_key = job.variant_key;
         let variant_id = job.variant_id.clone();
-        let (at, how) = b.begin(i, &job.prompt, variant_key, &variant_id);
+        let (at, how, spec_synced) = b.begin(i, &job.prompt, variant_key, &variant_id);
         let slot = &mut b.slots[i];
         (slot.busy, slot.last_used, slot.last_used_at) = (true, clock, Some(Instant::now()));
         b.recent = i;
@@ -760,6 +989,9 @@ impl Stream {
             variant_key,
             variant_id,
             adapter,
+            spec_synced,
+            adaptive_k: AdaptiveDraftK::new(),
+            spec_stats: SpecStats::default(),
             job,
         })
     }
@@ -868,6 +1100,282 @@ impl Stream {
         self.after_head(b, sh)
     }
 
+    /// Speculative decode cycle for a solo stream (or size-1 variant group, e.g. A/B Split with
+    /// distinct knobs/characters). Falls back to plain `decode` automatically when MTP is disabled,
+    /// unsynced, near `max_tokens`/`max_ctx`, or during adaptive cooldown.
+    fn decode_spec(&mut self, b: &mut Backend, sh: &Shared, batch: usize) -> Result<(), GenError> {
+        let remaining = self.max_new.saturating_sub(self.generated.len());
+        let pos = b.sess(self.slot).pos;
+        let ctx_rem = sh.args.max_ctx.saturating_sub(pos);
+        let mtp_ready = self.spec_synced
+            && b.mtp.is_some()
+            && b.verifier.is_some()
+            && b.slots[self.slot].mtp.as_ref().is_some_and(|ms| ms.hi() == pos);
+        let max_k = if mtp_ready && remaining >= 2 && ctx_rem >= 2 {
+            7.min(remaining - 1).min(ctx_rem - 1)
+        } else {
+            0
+        };
+        let draft_k = if max_k > 0 { self.adaptive_k.next_k(max_k) } else { 0 };
+        if draft_k == 0 {
+            self.adaptive_k.on_plain_token();
+            return self.decode(b, sh, batch);
+        }
+
+        let anchor = self.next.take().expect("a decoding stream has its next token");
+        self.batch_sum += batch;
+        self.batch_max = self.batch_max.max(batch);
+        self.batch_steps += 1;
+
+        let mode = spec::select_draft_mode(&self.params);
+        let mut seeds = [0u64; 7];
+        if matches!(mode, DraftMode::Sampled { .. }) {
+            for s in seeds.iter_mut().take(draft_k) {
+                *s = self.rng.next_u64();
+            }
+        }
+
+        let prop = {
+            let eng = &b.eng.as_ref().expect("the weights are wrapped before a job runs").0;
+            let mtp = b.mtp.as_mut().unwrap();
+            let ms = b.slots[self.slot].mtp.as_mut().unwrap();
+            mtp.propose_slot(eng, ms, anchor, pos, draft_k, mode, &seeds[..draft_k], false)
+        }
+        .map_err(|e| {
+            b.slots[self.slot].store.forget();
+            if let Some(ms) = b.slots[self.slot].mtp.as_mut() {
+                ms.reset();
+            }
+            GenError::Engine(e)
+        })?;
+
+        let mut toks = Vec::with_capacity(draft_k + 1);
+        toks.push(anchor);
+        toks.extend_from_slice(&prop.ids);
+
+        // Save checkpoint sliding KV rows for ALL N rows BEFORE verify_rows overwrites them!
+        b.save_rows(self.slot, toks.len());
+
+        let outs = {
+            let eng = &b.eng.as_ref().expect("the weights are wrapped before a job runs").0;
+            let v = b.verifier.as_ref().unwrap();
+            let sess = b.slots[self.slot].sess.as_mut().expect("an admitted slot's session is allocated");
+            eng.verify_rows_with_adapter(v, sess, &toks, false, false, self.adapter.as_ref())
+        }
+        .map_err(|e| {
+            b.slots[self.slot].store.forget();
+            if let Some(ms) = b.slots[self.slot].mtp.as_mut() {
+                ms.reset();
+            }
+            GenError::Engine(e)
+        })?
+        .1;
+
+        let vocab = sh.tok.vocab_size();
+        let record_margins = sh.args.record.is_some();
+        let mut accepted = 0usize;
+        let mut emitted = 0usize;
+        let mut commit_a = 0usize;
+        let mut last_tok = 0u32;
+        let mut stream_ended = false;
+        let mut verify_err: Option<String> = None;
+
+        {
+            let eng = &b.eng.as_ref().expect("wrapped").0;
+            let v = b.verifier.as_ref().unwrap();
+            let mtp = b.mtp.as_ref().unwrap();
+            let scratch = &mut b.spec_scratch;
+
+            let mut rejected = false;
+            for j in 0..draft_k {
+                let row_logits = v.logits(eng, j);
+                if record_margins {
+                    let ((i1, v1), (i2, v2)) = crate::reference::cmd::top2(row_logits);
+                    self.margins.push([i1 as f64, v1 as f64, i2 as f64, v2 as f64]);
+                }
+                let only_pair: [u32; 2];
+                let only = if self.no_tools && self.parser.after_header() {
+                    let m = sh.marks.expect("instruct marks");
+                    only_pair = [m.think, m.text];
+                    Some(&only_pair[..])
+                } else {
+                    None
+                };
+                let dec = if self.params.greedy() {
+                    spec::verify_greedy_row(row_logits, outs[j].argmax.0, prop.ids[j], &self.banned, only, vocab)
+                } else {
+                    spec::verify_sampled_row(
+                        row_logits,
+                        outs[j].argmax.0,
+                        prop.ids[j],
+                        prop.q[j],
+                        mode,
+                        || mtp.sampled_logits(j),
+                        &self.banned,
+                        only,
+                        &self.params,
+                        &mut self.rng,
+                        scratch,
+                        vocab,
+                    )
+                };
+                let (tok, is_acc) = match dec {
+                    Ok(VerifyDecision::Accept(t)) => (t, true),
+                    Ok(VerifyDecision::Reject(t)) => (t, false),
+                    Err(e) => {
+                        v.abort();
+                        verify_err = Some(e);
+                        break;
+                    }
+                };
+                commit_a = j;
+                emitted += 1;
+                if is_acc {
+                    accepted += 1;
+                }
+                last_tok = tok;
+                self.generated.push(tok);
+                let t0 = self.t0;
+                self.ttft.get_or_insert_with(|| t0.elapsed());
+                if tok == self.eos_id {
+                    self.finish = "stop";
+                    stream_ended = true;
+                    break;
+                }
+                for e in self.parser.push(tok, &sh.tok) {
+                    self.emit(e);
+                }
+                if self.parser.in_reasoning() {
+                    self.reasoning_tokens += 1;
+                }
+                if self.stopped {
+                    self.finish = "stop";
+                    stream_ended = true;
+                    break;
+                }
+                if self.generated.len() >= self.max_new || pos + j + 1 >= sh.args.max_ctx {
+                    stream_ended = true;
+                    break;
+                }
+                if !is_acc {
+                    rejected = true;
+                    break;
+                }
+            }
+
+            if verify_err.is_none() && !rejected && !stream_ended {
+                let row_logits = v.logits(eng, draft_k);
+                if record_margins {
+                    let ((i1, v1), (i2, v2)) = crate::reference::cmd::top2(row_logits);
+                    self.margins.push([i1 as f64, v1 as f64, i2 as f64, v2 as f64]);
+                }
+                let only_pair: [u32; 2];
+                let only = if self.no_tools && self.parser.after_header() {
+                    let m = sh.marks.expect("instruct marks");
+                    only_pair = [m.think, m.text];
+                    Some(&only_pair[..])
+                } else {
+                    None
+                };
+                match spec::sample_bonus_row(
+                    row_logits,
+                    outs[draft_k].argmax.0,
+                    &self.banned,
+                    only,
+                    &self.params,
+                    &mut self.rng,
+                    vocab,
+                ) {
+                    Ok(bonus) => {
+                        commit_a = draft_k;
+                        emitted += 1;
+                        last_tok = bonus;
+                        self.generated.push(bonus);
+                        let t0 = self.t0;
+                        self.ttft.get_or_insert_with(|| t0.elapsed());
+                        if bonus == self.eos_id {
+                            self.finish = "stop";
+                            stream_ended = true;
+                        } else {
+                            for e in self.parser.push(bonus, &sh.tok) {
+                                self.emit(e);
+                            }
+                            if self.parser.in_reasoning() {
+                                self.reasoning_tokens += 1;
+                            }
+                            if self.stopped {
+                                self.finish = "stop";
+                                stream_ended = true;
+                            } else if self.generated.len() >= self.max_new || pos + draft_k + 1 >= sh.args.max_ctx {
+                                stream_ended = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        v.abort();
+                        verify_err = Some(e);
+                    }
+                }
+            }
+
+            if verify_err.is_none() {
+                if let Some(r) = self.routes.as_mut() {
+                    let nv = eng.plan.visits.len();
+                    for j in 0..=commit_a {
+                        for vi in 0..nv {
+                            r.record(vi, pos + j, &v.rows.chosen(eng, j, vi));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = verify_err {
+            b.slots[self.slot].store.forget();
+            if let Some(ms) = b.slots[self.slot].mtp.as_mut() {
+                ms.reset();
+            }
+            return Err(GenError::Engine(e));
+        }
+
+        // Commit accepted prefix on GPU, update target Store, and stage committed taps into MTP.
+        {
+            let eng = &b.eng.as_ref().expect("wrapped").0;
+            let v = b.verifier.as_ref().unwrap();
+            let slot = &mut b.slots[self.slot];
+            let sess = slot.sess.as_mut().expect("allocated");
+            if let Err(e) = eng.commit_rows(v, sess, commit_a) {
+                v.abort();
+                slot.store.forget();
+                if let Some(ms) = slot.mtp.as_mut() {
+                    ms.reset();
+                }
+                return Err(GenError::Engine(e));
+            }
+            slot.store.ran(&toks[..=commit_a]);
+            if let Some(ms) = slot.mtp.as_mut() {
+                if ms.hi() == pos {
+                    if let Ok(taps) = sess.taps_rows(pos, commit_a + 1) {
+                        let _ = ms.stage(pos, &taps);
+                    }
+                }
+            }
+        }
+
+        self.spec_stats.record_cycle(draft_k, accepted, emitted);
+        self.adaptive_k.on_spec_cycle(accepted, draft_k);
+
+        if stream_ended {
+            self.end = Some(Ok(()));
+            return Ok(());
+        }
+        if self.job.cancel.load(Ordering::Relaxed) {
+            return Err(GenError::Cancelled);
+        }
+        self.next = Some(last_tok);
+        Ok(())
+    }
+
     /// After a step with the head, from its logits (still in the arena): `generate`'s loop body. The next
     /// token is sampled and emitted; then either `next` is set (step again) or `end` (finished).
     fn after_head(&mut self, b: &mut Backend, sh: &Shared) -> Result<(), GenError> {
@@ -892,6 +1400,9 @@ impl Stream {
                 Err(e) => {
                     // The session ran a step whose logits were not numbers: do not resume from it.
                     b.slots[self.slot].store.forget();
+                    if let Some(ms) = b.slots[self.slot].mtp.as_mut() {
+                        ms.reset();
+                    }
                     return Err(GenError::Engine(e));
                 }
             },
@@ -979,6 +1490,15 @@ impl Stream {
             timings["character"] = json!(cid);
             timings["knobs"] = crate::cartridge::rounded_knobs_json(&self.job.effective_knobs);
             timings["variant_key"] = json!(format!("{:#018x}", self.variant_key));
+        }
+        if self.spec_stats.cycles > 0 {
+            timings["spec"] = json!({
+                "cycles": self.spec_stats.cycles,
+                "drafted": self.spec_stats.drafted,
+                "accepted": self.spec_stats.accepted,
+                "accept_rate": (self.spec_stats.accept_rate() * 1000.0).round() / 1000.0,
+                "tokens_per_cycle": (self.spec_stats.tokens_per_cycle() * 100.0).round() / 100.0,
+            });
         }
         (timings, usage)
     }
@@ -1149,17 +1669,65 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
         Err(e) => return drop(ready.send(Err(fail(e)))),
     };
     let a = &sh.args;
+    let mtp_fatal = a.mtp.is_some();
+    let mut spec_rejected: Option<String> = None;
+    let mtp_owned: Option<(PathBuf, SafeTensors, DraftConfig)> = match spec::resolve_mtp(
+        a.spec,
+        a.mtp.as_deref(),
+        &a.ckpt,
+        &a.model,
+        sh.trunk == Trunk::Base,
+    ) {
+        Ok(MtpResolution::Ready { path, cfg: dcfg }) => match SafeTensors::open(&path) {
+            Ok(dst) => Some((path, dst, dcfg)),
+            Err(e) => {
+                if mtp_fatal {
+                    return drop(ready.send(Err(fail(format!("--mtp {}: {e}", path.display())))));
+                }
+                spec_rejected = Some(format!("{}: {e}", path.display()));
+                None
+            }
+        },
+        Ok(MtpResolution::Rejected(why)) => {
+            spec_rejected = Some(why);
+            None
+        }
+        Ok(MtpResolution::Disabled | MtpResolution::SkippedBase | MtpResolution::NotFound) => None,
+        Err(e) => return drop(ready.send(Err(fail(e)))),
+    };
+    let mtp_ref = mtp_owned
+        .as_ref()
+        .map(|(p, dst, dcfg)| (p.as_path(), dst, dcfg.clone()));
     let init_reg = sh.reg.read().unwrap().clone();
-    let mut b = match Backend::new(&st, rw, a.max_ctx, a.chunk, a.kv, a.reuse, a.slots, pack.as_ref(), &init_reg) {
+    let mut b = match Backend::new(&st, rw, a.max_ctx, a.chunk, a.kv, a.reuse, a.slots, pack.as_ref(), &init_reg, mtp_ref, mtp_fatal) {
         Ok(b) => b,
         Err(e) => return drop(ready.send(Err(fail(e)))),
     };
+    if spec_rejected.is_none() {
+        spec_rejected = b.spec_rejected.clone();
+    }
+    if !sh.args.quiet {
+        if let Some((path, _, _)) = &mtp_owned {
+            if let Some(ref m) = b.mtp {
+                eprintln!(
+                    "serve: bundled MTP drafter enabled ({}, fold {:.0} ms, model {:.0} MiB, {:.0} MiB/slot)",
+                    path.display(),
+                    m.fold_s * 1e3,
+                    m.model_bytes() as f64 / (1024.0 * 1024.0),
+                    m.slot_bytes() as f64 / (1024.0 * 1024.0),
+                );
+            }
+        }
+        if let Some(ref why) = spec_rejected {
+            eprintln!("serve: NOT using bundled MTP drafter, falling back to plain decode: {why}");
+        }
+    }
     drop(init_reg);
     for s in &mut b.slots {
         s.store.exact = a.exact_resume;
     }
     b.edit = edit_rec.clone();
-    if a.slots >= 2 && !a.one_row_steps {
+    if a.slots >= 2 && !a.one_row_steps && b.verifier.is_none() {
         match b.eng.as_ref().expect("wrapped at load").0.rows(a.batch.min(8)) {
             Ok(r) => b.rows = Some(r),
             Err(e) => return drop(ready.send(Err(fail(e)))),
@@ -1182,6 +1750,8 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
         s.pack_map = pack.as_ref().map_or((0, 0), |p| (p.map.as_ptr() as usize, p.map.len()));
         s.pack = pack.as_ref().map(|p| p.path.display().to_string());
         s.pack_rejected = pack_rejected;
+        s.spec = b.spec_health_json();
+        s.spec_rejected = spec_rejected;
         s.edit = edit_rec;
         s.kv_bytes = b.session_bytes();
         s.arena_bytes = b.arena_bytes();
@@ -1269,6 +1839,9 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
                 for slot in &mut b.slots {
                     if slot.store.variant_key != 0 {
                         slot.store.forget();
+                        if let Some(ms) = slot.mtp.as_mut() {
+                            ms.reset();
+                        }
                     }
                 }
                 update_status(&sh, &b, &active);
@@ -1340,14 +1913,14 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
                     Err(e) => active[k].end = Some(Err(e)),
                 }
             }
-            Some(Tick::Decode) if decoding >= 2 && b.rows.is_some() => {
-                // B1 stage B + P1: group decoding streams by `variant_key` so same-character/same-knob
-                // streams batch in B-row steps at full speed while mixed-character streams never corrupt
-                // each other and interleave token-by-token bit-identically to solo runs.
+            Some(Tick::Decode) if decoding >= 2 && !a.one_row_steps && b.active_rows().is_some() => {
+                // Group decoding streams by `variant_key` so same-character/same-knob streams batch
+                // in B-row steps while size-1 groups (including Studio A/B Split with distinct
+                // knobs/characters) run speculative verify on their turn.
                 let t = Instant::now();
                 let nv = b.layout.visits.len();
                 let idx: Vec<usize> = (0..active.len()).filter(|&j| active[j].next.is_some()).collect();
-                let bmax = b.rows.as_ref().map_or(1, |r| r.bmax);
+                let bmax = b.active_rows().map_or(1, |r| r.bmax);
                 let mut vgroups: Vec<Vec<usize>> = Vec::new();
                 for &j in &idx {
                     let vk = active[j].variant_key;
@@ -1364,7 +1937,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
                 for gidx in vgroups {
                     if gidx.len() == 1 {
                         let j = gidx[0];
-                        if let Err(e) = active[j].decode(&mut b, &sh, gidx.len()) {
+                        if let Err(e) = active[j].decode_spec(&mut b, &sh, gidx.len()) {
                             active[j].end = Some(Err(e));
                         }
                         continue;
@@ -1414,7 +1987,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
                 let t = Instant::now();
                 for s in active.iter_mut() {
                     if s.next.is_some() {
-                        if let Err(e) = s.decode(&mut b, &sh, decoding) {
+                        if let Err(e) = s.decode_spec(&mut b, &sh, decoding) {
                             s.end = Some(Err(e));
                         }
                     }
@@ -1447,7 +2020,16 @@ fn health(sh: &Shared) -> Value {
     // calls below (a `mincore` over the whole mapping, the kernel's footprint) must not hold them up.
     let s = {
         let s = sh.status.lock().unwrap();
-        Status { error: s.error.clone(), pack: s.pack.clone(), pack_rejected: s.pack_rejected.clone(), edit: s.edit.clone(), slots: s.slots.clone(), ..*s }
+        Status {
+            error: s.error.clone(),
+            pack: s.pack.clone(),
+            pack_rejected: s.pack_rejected.clone(),
+            spec: s.spec.clone(),
+            spec_rejected: s.spec_rejected.clone(),
+            edit: s.edit.clone(),
+            slots: s.slots.clone(),
+            ..*s
+        }
     };
     let gib = |b: u64| (b as f64 / (1u64 << 30) as f64 * 1000.0).round() / 1000.0;
     let resident = (s.map.1 > 0).then(|| crate::meter::resident_bytes(s.map.0 as *const u8, s.map.1)).flatten();
@@ -1480,6 +2062,8 @@ fn health(sh: &Shared) -> Value {
         "weights_resident_gib": resident.map(gib),
         "pack": s.pack,
         "pack_rejected": s.pack_rejected,
+        "spec": s.spec,
+        "spec_rejected": s.spec_rejected,
         "sampler": if sh.args.f32_sampler { "f32" } else { "exact" },
         "pack_resident_gib": (s.pack_map.1 > 0).then(|| crate::meter::resident_bytes(s.pack_map.0 as *const u8, s.pack_map.1)).flatten().map(gib),
         "phys_footprint_gib": fp.map(|f| gib(f.0)),

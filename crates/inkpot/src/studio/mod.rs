@@ -44,6 +44,7 @@ usage:
                 [--server http://127.0.0.1:18431] [--trunk auto|instruct|base]
                 [--agent-server http://127.0.0.1:18432] [--agent-model inkling-2-mini]
                 [--ckpt <dir>] [--pack <f>|--no-pack] [--kv half|f32] [--max-ctx <auto>]
+                [--no-spec] [--mtp <mtp.safetensors>]
                 [--default-effort low|minimal|medium|high|max|<0..1>]
                 [--backend metal|ref] [--threads 12]
                 [--dump-screens <out_dir>]
@@ -90,6 +91,8 @@ pub struct Args {
     pub ckpt: Option<PathBuf>,
     pub pack: Option<PathBuf>,
     pub no_pack: bool,
+    pub no_spec: bool,
+    pub mtp: Option<PathBuf>,
     pub kv: Option<String>,
     pub max_ctx: usize,
     pub default_effort: String,
@@ -114,7 +117,7 @@ pub fn default_studio_max_ctx() -> usize {
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut f = crate::serve::Flags::parse(
         args,
-        &["no-pack", "allow-bash", "agent-workspace-tools"],
+        &["no-pack", "no-spec", "allow-bash", "agent-workspace-tools"],
     )?;
     let model = match f.positional.as_slice() {
         [] => None,
@@ -144,6 +147,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         ckpt: f.take("ckpt").map(PathBuf::from),
         pack: f.take("pack").map(PathBuf::from),
         no_pack: f.switch("no-pack"),
+        no_spec: f.switch("no-spec"),
+        mtp: f.take("mtp").map(PathBuf::from),
         kv: f.take("kv"),
         max_ctx: f.num("max-ctx")?.unwrap_or_else(default_studio_max_ctx),
         default_effort: f.take("default-effort").unwrap_or_else(|| "low".into()),
@@ -155,6 +160,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     crate::serve::Trunk::validate_flag(&a.trunk)?;
     if a.no_pack && a.pack.is_some() {
         return Err("--pack and --no-pack together".into());
+    }
+    if a.no_spec && a.mtp.is_some() {
+        return Err("--mtp and --no-spec together".into());
     }
     if let Some(b) = a.backend.as_deref() {
         if !matches!(b, "metal" | "ref") {
@@ -284,6 +292,12 @@ fn launch_in_process_server(a: &Args, model_path: &std::path::Path) -> Result<st
         cartridge: None,
         characters: Some(a.characters.clone()),
         f32_sampler: true,
+        spec: if a.no_spec {
+            crate::serve::spec::SpecMode::Off
+        } else {
+            crate::serve::spec::SpecMode::Auto
+        },
+        mtp: a.mtp.clone(),
         quiet: true,
     };
     crate::serve::server::start_ephemeral(sargs)

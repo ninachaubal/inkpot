@@ -43,6 +43,7 @@ pub struct HealthInfo {
     pub model: String,
     pub characters: Vec<String>,
     pub max_ctx: usize,
+    pub spec_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +101,7 @@ pub enum StreamEvent {
     Done {
         lane: StreamLane,
         tok_per_sec: Option<f64>,
+        spec_tpc: Option<f64>,
         prompt_tokens: usize,
         completion_tokens: usize,
         reasoning_tokens: usize,
@@ -219,6 +221,11 @@ impl Client {
             .as_array()
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        let spec_enabled = v
+            .get("spec")
+            .and_then(|s| s.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Ok(HealthInfo {
             status: v["status"].as_str().unwrap_or("unknown").to_string(),
             backend: v["backend"].as_str().unwrap_or("metal").to_string(),
@@ -226,6 +233,7 @@ impl Client {
             model: v["model"].as_str().unwrap_or("inkling-2-mini").to_string(),
             characters: chars,
             max_ctx: v["max_ctx"].as_u64().unwrap_or(8192) as usize,
+            spec_enabled,
         })
     }
 
@@ -428,6 +436,7 @@ impl Client {
 
         let t0 = Instant::now();
         let mut tok_per_sec: Option<f64> = None;
+        let mut spec_tpc: Option<f64> = None;
         let mut prompt_tokens = 0usize;
         let mut completion_tokens = 0usize;
         let mut reasoning_tokens = 0usize;
@@ -460,6 +469,9 @@ impl Client {
                     if let Some(t) = v.get("timings") {
                         if let Some(rps) = t["predicted_per_second"].as_f64() {
                             tok_per_sec = Some(rps);
+                        }
+                        if let Some(tpc) = t.get("spec").and_then(|s| s.get("tokens_per_cycle")).and_then(Value::as_f64) {
+                            spec_tpc = Some(tpc);
                         }
                     }
                     if let Some(u) = v.get("usage") {
@@ -533,6 +545,7 @@ impl Client {
         let _ = tx.send(StreamEvent::Done {
             lane,
             tok_per_sec,
+            spec_tpc,
             prompt_tokens,
             completion_tokens,
             reasoning_tokens,

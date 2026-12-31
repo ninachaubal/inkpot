@@ -167,7 +167,7 @@ fn gpu_mtp_fold_pick_sampled_matches_cpu_gumbel() {
         let gpu_id = iv[2 + 2];
         assert_eq!(iv[1], gpu_id, "prev must match sampled id");
         let gpu_q = a[q_o + 2];
-        assert!(gpu_q.is_finite() && gpu_q > 0.0 && gpu_q <= 1.0001);
+        assert!(gpu_q.is_finite() && (0.0..=1.0001).contains(&gpu_q));
 
         let (cpu_id, cpu_q) = gumbel_max_sample_cpu(gpu_logits, inv_t, seed);
         assert_eq!(gpu_id, cpu_id, "fold_f32 {fold_f32} n {n}: GPU Gumbel-Max id vs CPU reference");

@@ -1462,7 +1462,11 @@ fn render_performance_rail(f: &mut Frame, area: Rect, app: &mut App) {
             "BF16 live".into()
         };
         let tps_str = if app.telemetry.tok_per_sec > 0.0 {
-            format!("{:.1} tok/s", app.telemetry.tok_per_sec)
+            if let Some(tpc) = app.telemetry.spec_tpc {
+                format!("{:.1} tok/s ({:.1}×)", app.telemetry.tok_per_sec, tpc)
+            } else {
+                format!("{:.1} tok/s", app.telemetry.tok_per_sec)
+            }
         } else {
             "-- tok/s".into()
         };

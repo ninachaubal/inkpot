@@ -577,8 +577,7 @@ impl MtpSlotState {
 // -------------------------------------------------------------------------------------------------
 // Shared `MtpModel` (weights, GPU-computed fold, pipelines, shared scratch arena)
 
-pub struct MtpModel<'e> {
-    pub eng: &'e Engine<'e>,
+pub struct MtpModel {
     pub cfg: DraftConfig,
     pub opts: Opts,
     wbuf: Buffer,
@@ -606,11 +605,11 @@ pub struct MtpModel<'e> {
     labels: RefCell<Vec<(&'static str, usize)>>,
 }
 
-impl<'e> MtpModel<'e> {
+impl MtpModel {
     /// Load `MtpModel` directly on the GPU, computing `fold = lm_head @ hidden_out` against
     /// `eng.w.unembed` (packed or raw) with zero raw BF16 page faults under `--pack` and zero
     /// temporary 636 MB CPU copies.
-    pub fn load_gpu(eng: &'e Engine<'e>, dst: &SafeTensors, cfg: DraftConfig, opts: Opts) -> Result<MtpModel<'e>, String> {
+    pub fn load_gpu(eng: &Engine, dst: &SafeTensors, cfg: DraftConfig, opts: Opts) -> Result<MtpModel, String> {
         let alpha = compute_alpha(dst, &cfg)?;
         let d = cfg.hidden;
         let r = cfg.rank;
@@ -647,7 +646,7 @@ impl<'e> MtpModel<'e> {
             }
             let mut rec = Rec::new(&eng.gpu.queue, false);
             let mut dummy_bytes = 0usize;
-            model.encode_unembed_rows(&mut rec, nb, &mut dummy_bytes)?;
+            model.encode_unembed_rows(eng, &mut rec, nb, &mut dummy_bytes)?;
             model.labels.borrow_mut().clear();
             rec.finish()?;
 
@@ -697,7 +696,7 @@ impl<'e> MtpModel<'e> {
     }
 
     /// Construct `MtpModel` using a precomputed CPU `Drafter`'s fold (useful for exactness tests).
-    pub fn from_cpu(eng: &'e Engine<'e>, dst: &SafeTensors, cpu: &Drafter, opts: Opts) -> Result<MtpModel<'e>, String> {
+    pub fn from_cpu(eng: &Engine, dst: &SafeTensors, cpu: &Drafter, opts: Opts) -> Result<MtpModel, String> {
         let valid = eng.cfg.unpadded_vocab;
         if cpu.vocab != valid {
             return Err(format!("reference fold covers {} ids, target head covers {valid}", cpu.vocab));
@@ -720,12 +719,12 @@ impl<'e> MtpModel<'e> {
     }
 
     fn init_common(
-        eng: &'e Engine<'e>,
+        eng: &Engine,
         dst: &SafeTensors,
         cfg: DraftConfig,
         opts: Opts,
         alpha: Vec<Vec<f32>>,
-    ) -> Result<MtpModel<'e>, String> {
+    ) -> Result<MtpModel, String> {
         let c = &eng.cfg;
         let d = cfg.hidden;
         let nv = eng.plan.visits.len();
@@ -912,7 +911,6 @@ impl<'e> MtpModel<'e> {
         }
 
         Ok(MtpModel {
-            eng,
             wbuf,
             norm: off("norm.weight")?,
             w1: off("markov_head.markov_w1.weight")?,
@@ -942,10 +940,10 @@ impl<'e> MtpModel<'e> {
     }
 
     /// Allocate a fresh per-slot `MtpSlotState` (lazy-called when a server slot is allocated).
-    pub fn alloc_slot(&self) -> Result<MtpSlotState, String> {
+    pub fn alloc_slot(&self, eng: &Engine) -> Result<MtpSlotState, String> {
         let kvd = self.cfg.kv_heads * self.cfg.head_dim;
         let bytes = (self.store_elems * self.opts.store.bytes()).max(16);
-        let store = self.eng.gpu.buffer(bytes)?;
+        let store = eng.gpu.buffer(bytes)?;
         Ok(MtpSlotState {
             store,
             store_at: self.store_layout.clone(),
@@ -1009,12 +1007,11 @@ impl<'e> MtpModel<'e> {
         rec.go2(g, pl, p, binds, groups, threads, bytes)
     }
 
-    fn embed(&self, rec: &mut Rec) -> Result<(), String> {
-        let e = self.eng;
-        let (pl, row_bytes) = e.embed_kernel(&self.k.embed, &self.k.embed_px)?;
-        let (eb, eo) = e.wb(&e.w.embed);
-        let (nb, no) = e.wb(&e.w.embed_norm);
-        let p = EmbedP { d: e.cfg.hidden as u32, tok: self.p.tok, out: self.p.x0, eps: e.cfg.eps };
+    fn embed(&self, eng: &Engine, rec: &mut Rec) -> Result<(), String> {
+        let (pl, row_bytes) = eng.embed_kernel(&self.k.embed, &self.k.embed_px)?;
+        let (eb, eo) = eng.wb(&eng.w.embed);
+        let (nb, no) = eng.wb(&eng.w.embed_norm);
+        let p = EmbedP { d: eng.cfg.hidden as u32, tok: self.p.tok, out: self.p.x0, eps: eng.cfg.eps };
         self.go(
             rec,
             "embed",
@@ -1024,17 +1021,16 @@ impl<'e> MtpModel<'e> {
             &[(1, &self.arena, 0), (2, eb, eo), (3, nb, no), (8, &self.ints, 0)],
             (1, 1),
             TPG,
-            row_bytes + e.cfg.hidden * 2,
+            row_bytes + eng.cfg.hidden * 2,
         )
     }
 
-    fn encode_unembed_rows(&self, rec: &mut Rec, np: usize, bytes: &mut usize) -> Result<(), String> {
+    fn encode_unembed_rows(&self, eng: &Engine, rec: &mut Rec, np: usize, bytes: &mut usize) -> Result<(), String> {
         let d = self.cfg.hidden;
         let pp = &self.p;
         let a = &self.arena;
-        let e = self.eng;
-        let unembed = &e.w.unembed;
-        let (ub, uo) = e.wb(unembed);
+        let unembed = &eng.w.unembed;
+        let (ub, uo) = eng.wb(unembed);
         let hy = round_up(d, 4) as u32;
         match unembed.px {
             Some(px) if px.cols == d && px.seg == d && px.rows >= self.valid => {
@@ -1260,7 +1256,7 @@ impl<'e> MtpModel<'e> {
 
     /// Flush all pending staged taps of `slot` into `slot.store` (in chunks of at most `opts.push_max`),
     /// updating `slot.bk.ctx_hi`, `slot.bk.frnn`, checkpoint backups, and `last_undo`.
-    pub fn flush_slot(&mut self, slot: &mut MtpSlotState) -> Result<f64, String> {
+    pub fn flush_slot(&mut self, eng: &Engine, slot: &mut MtpSlotState) -> Result<f64, String> {
         let Some((mut first, data)) = slot.bk.pending.take() else {
             return Ok(0.0);
         };
@@ -1284,7 +1280,7 @@ impl<'e> MtpModel<'e> {
                 let t = metal::buffer_slice_mut::<f32>(&self.taps, self.opts.push_max * w);
                 t[..take * w].copy_from_slice(&data[done * w..(done + take) * w]);
             }
-            let mut rec = Rec::new(&self.eng.gpu.queue, false);
+            let mut rec = Rec::new(&eng.gpu.queue, false);
             let mut bytes = 0usize;
             self.encode_push_chunk(&mut rec, slot, first, take, &mut bytes)?;
             self.labels.borrow_mut().clear();
@@ -1307,6 +1303,7 @@ impl<'e> MtpModel<'e> {
     #[allow(clippy::too_many_arguments)]
     pub fn propose_slot(
         &mut self,
+        eng: &Engine,
         slot: &mut MtpSlotState,
         anchor: u32,
         m: usize,
@@ -1341,7 +1338,7 @@ impl<'e> MtpModel<'e> {
                 let flush_n = total_rows - keep;
                 let tail = data.split_off(flush_n * w);
                 slot.bk.pending = Some((first, data));
-                self.flush_slot(slot)?;
+                self.flush_slot(eng, slot)?;
                 Some((first + flush_n, tail))
             } else {
                 Some((first, data))
@@ -1353,7 +1350,7 @@ impl<'e> MtpModel<'e> {
         self.labels.borrow_mut().clear();
         let c = self.cfg.clone();
         let (d, qd, kvd, r) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim, c.rank);
-        let mut rec = Rec::new(&self.eng.gpu.queue, self.profile);
+        let mut rec = Rec::new(&eng.gpu.queue, self.profile);
         let mut bytes = 0usize;
 
         let push_info = if let Some((first, data)) = pending_tail {
@@ -1392,7 +1389,7 @@ impl<'e> MtpModel<'e> {
         self.rope_table(self.p.cs, m, NR);
         let (pp, a) = (&self.p, &self.arena);
         let el = self.opts.store.bytes();
-        self.embed(&mut rec)?;
+        self.embed(eng, &mut rec)?;
 
         let mut ctx_keys = Vec::new();
         for (l, ly) in self.layers.iter().enumerate() {
@@ -1463,13 +1460,13 @@ impl<'e> MtpModel<'e> {
 
         // Final norm and raw LM head over the `steps` proposal rows (saves work when steps < 7).
         self.rms(&mut rec, "norm", pp.h + d as u32, d, pp.hb, pp.hblk, self.norm, steps)?;
-        self.encode_unembed_rows(&mut rec, steps, &mut bytes)?;
+        self.encode_unembed_rows(eng, &mut rec, steps, &mut bytes)?;
 
         // Markov chain (`steps` steps).
         let hy = round_up(d, 4) as u32;
         let w5 = 2 * r + 2 * d;
         let fel = self.opts.fold.bytes();
-        let softcap = self.eng.cfg.final_softcap;
+        let softcap = eng.cfg.final_softcap;
         for s in 0..steps {
             let cp = ChainInP {
                 inp: pp.inp,
@@ -1556,7 +1553,8 @@ impl<'e> MtpModel<'e> {
 // Single-stream convenience wrapper (`Mtp<'e>` for `spec::mtp::MtpMetal`)
 
 pub struct Mtp<'e> {
-    pub model: MtpModel<'e>,
+    pub eng: &'e Engine<'e>,
+    pub model: MtpModel,
     pub slot: MtpSlotState,
     pub steps: usize,
     pub dbg: bool,
@@ -1566,15 +1564,15 @@ impl<'e> Mtp<'e> {
     pub fn load_gpu(eng: &'e Engine<'e>, dst: &SafeTensors, cfg: DraftConfig, opts: Opts) -> Result<Mtp<'e>, String> {
         let steps = cfg.k();
         let model = MtpModel::load_gpu(eng, dst, cfg, opts)?;
-        let slot = model.alloc_slot()?;
-        Ok(Mtp { model, slot, steps, dbg: false })
+        let slot = model.alloc_slot(eng)?;
+        Ok(Mtp { eng, model, slot, steps, dbg: false })
     }
 
     pub fn from_cpu(eng: &'e Engine<'e>, dst: &SafeTensors, cpu: &Drafter, opts: Opts) -> Result<Mtp<'e>, String> {
         let steps = cpu.cfg.k();
         let model = MtpModel::from_cpu(eng, dst, cpu, opts)?;
-        let slot = model.alloc_slot()?;
-        Ok(Mtp { model, slot, steps, dbg: false })
+        let slot = model.alloc_slot(eng)?;
+        Ok(Mtp { eng, model, slot, steps, dbg: false })
     }
 
     pub fn reset(&mut self) {
@@ -1586,10 +1584,10 @@ impl<'e> Mtp<'e> {
     }
 
     pub fn flush(&mut self) -> Result<f64, String> {
-        self.model.flush_slot(&mut self.slot)
+        self.model.flush_slot(self.eng, &mut self.slot)
     }
 
     pub fn propose(&mut self, anchor: u32, m: usize) -> Result<Out, String> {
-        self.model.propose_slot(&mut self.slot, anchor, m, self.steps, DraftMode::Greedy, &[], self.dbg)
+        self.model.propose_slot(self.eng, &mut self.slot, anchor, m, self.steps, DraftMode::Greedy, &[], self.dbg)
     }
 }
