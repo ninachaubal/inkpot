@@ -1105,10 +1105,7 @@ mod tests {
                     }
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
-                    loop {
-                        let Ok(n) = stream.read(&mut tmp) else {
-                            break;
-                        };
+                    while let Ok(n) = stream.read(&mut tmp) {
                         if n == 0 {
                             break;
                         }
