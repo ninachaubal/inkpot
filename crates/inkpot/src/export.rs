@@ -631,11 +631,12 @@ pub fn run_quiet(a: &Args, quiet: bool) -> Result<bool, String> {
             let spec = if spec_path.is_file() {
                 crate::synth::spec::SynthSpec::load(&spec_path)?
             } else {
-                let mut s = crate::synth::spec::SynthSpec::default();
-                s.id = cart.manifest.id.clone();
-                s.name = cart.manifest.name.clone();
-                s.description = cart.manifest.description.clone();
-                s
+                crate::synth::spec::SynthSpec {
+                    id: cart.manifest.id.clone(),
+                    name: cart.manifest.name.clone(),
+                    description: cart.manifest.description.clone(),
+                    ..Default::default()
+                }
             };
             let card = spec.to_card_v2_json();
             if let Some(parent) = a.out.parent().filter(|p| !p.as_os_str().is_empty()) {

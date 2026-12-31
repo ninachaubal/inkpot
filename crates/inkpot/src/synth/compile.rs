@@ -1625,15 +1625,15 @@ pub fn synthesize_cartridge_quiet(
         if !cy.is_empty() {
             push_knob(&mut knob_tensors, &mut active_knobs, "custom_y", &cy);
         }
-    } else if uce.is_none()
+    } else if !quiet
+        && !crate::is_tui_stderr_suppressed()
+        && uce.is_none()
         && (!spec.gold_replies().is_empty() || !spec.anti_slop_replies().is_empty())
     {
-        if !quiet && !crate::is_tui_stderr_suppressed() {
-            eprintln!(
-                "inkpot synth: warning: uce-gemma not found; [+ GOLD]/[- ANTI-SLOP] dialogue samples were ignored \
-                 (static persona compiled from resting dials and explicit uce_pins only)"
-            );
-        }
+        eprintln!(
+            "inkpot synth: warning: uce-gemma not found; [+ GOLD]/[- ANTI-SLOP] dialogue samples were ignored \
+             (static persona compiled from resting dials and explicit uce_pins only)"
+        );
     }
 
     let knobs_bytes = if !knob_tensors.is_empty() {
