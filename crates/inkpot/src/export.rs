@@ -548,6 +548,11 @@ fn export_inkpot(
 }
 
 pub fn run(a: &Args) -> Result<bool, String> {
+    run_quiet(a, false)
+}
+
+pub fn run_quiet(a: &Args, quiet: bool) -> Result<bool, String> {
+    let suppress = quiet || crate::is_tui_stderr_suppressed();
     let cfg = match &a.config {
         Some(p) => TextConfig::load(p)?,
         None => TextConfig::from_json(DEFAULT_INKLING2_MINI_CFG)?,
@@ -567,51 +572,59 @@ pub fn run(a: &Args) -> Result<bool, String> {
             let dt = a.dtype.unwrap_or(OutDtype::Bf16);
             let (combined, skipped_b) = combine_active(&cart, &overrides, a.include_tier_b)?;
             let bytes = export_peft(&a.out, &combined, true, &base_model, dt)?;
-            println!(
-                "export peft-vllm: wrote {} target(s) ({} tensors, {bytes} B, {:?}) to {}{}",
-                combined.len(),
-                combined.len() * 2,
-                dt,
-                a.out.display(),
-                if skipped_b > 0 {
-                    format!(" (omitted {skipped_b} Tier-B target(s); pass --include-tier-b to keep them)")
-                } else {
-                    String::new()
-                }
-            );
+            if !suppress {
+                println!(
+                    "export peft-vllm: wrote {} target(s) ({} tensors, {bytes} B, {:?}) to {}{}",
+                    combined.len(),
+                    combined.len() * 2,
+                    dt,
+                    a.out.display(),
+                    if skipped_b > 0 {
+                        format!(" (omitted {skipped_b} Tier-B target(s); pass --include-tier-b to keep them)")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
         }
         Format::PeftHf => {
             let dt = a.dtype.unwrap_or(OutDtype::Bf16);
             let (combined, _) = combine_active(&cart, &overrides, true)?;
             let bytes = export_peft(&a.out, &combined, false, &base_model, dt)?;
-            println!(
-                "export peft-hf: wrote {} target(s) ({} tensors, {bytes} B, {:?}) to {}",
-                combined.len(),
-                combined.len() * 2,
-                dt,
-                a.out.display()
-            );
+            if !suppress {
+                println!(
+                    "export peft-hf: wrote {} target(s) ({} tensors, {bytes} B, {:?}) to {}",
+                    combined.len(),
+                    combined.len() * 2,
+                    dt,
+                    a.out.display()
+                );
+            }
         }
         Format::Gguf => {
             let dt = a.dtype.unwrap_or(OutDtype::F32);
             let (combined, _) = combine_active(&cart, &overrides, true)?;
             let (file, bytes) = export_gguf(&a.out, &combined, dt)?;
-            println!(
-                "export gguf: wrote {} target(s) ({} tensors, {bytes} B, {:?}) to {}",
-                combined.len(),
-                combined.len() * 2,
-                dt,
-                file.display()
-            );
+            if !suppress {
+                println!(
+                    "export gguf: wrote {} target(s) ({} tensors, {bytes} B, {:?}) to {}",
+                    combined.len(),
+                    combined.len() * 2,
+                    dt,
+                    file.display()
+                );
+            }
         }
         Format::Inkpot => {
             let bytes = export_inkpot(&a.out, Some(&a.cartridge), &cart, &overrides, &base_model, a.dtype)?;
-            println!(
-                "export inkpot: wrote cartridge {:?} ({bytes} B, {} knob(s)) to {}",
-                cart.manifest.id,
-                cart.knobs.len(),
-                a.out.display()
-            );
+            if !suppress {
+                println!(
+                    "export inkpot: wrote cartridge {:?} ({bytes} B, {} knob(s)) to {}",
+                    cart.manifest.id,
+                    cart.knobs.len(),
+                    a.out.display()
+                );
+            }
         }
         Format::V2Json => {
             let spec_path = a.cartridge.join("spec.json");
@@ -631,11 +644,13 @@ pub fn run(a: &Args) -> Result<bool, String> {
             }
             let text = serde_json::to_string_pretty(&card).unwrap() + "\n";
             std::fs::write(&a.out, &text).map_err(|e| format!("{}: {e}", a.out.display()))?;
-            println!(
-                "export v2-json: wrote Character Card V2 ({} B) to {}",
-                text.len(),
-                a.out.display()
-            );
+            if !suppress {
+                println!(
+                    "export v2-json: wrote Character Card V2 ({} B) to {}",
+                    text.len(),
+                    a.out.display()
+                );
+            }
         }
     }
     Ok(true)

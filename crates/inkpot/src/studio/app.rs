@@ -5156,7 +5156,7 @@ impl App {
             dtype: Some(crate::export::OutDtype::Bf16),
             config: None,
         };
-        crate::export::run(&args)?;
+        crate::export::run_quiet(&args, true)?;
         let bytes = dir_or_file_bytes(&out_path);
         Ok(format!(
             "Exported {} → {} ({})",

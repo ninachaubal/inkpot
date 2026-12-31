@@ -1202,6 +1202,29 @@ pub fn synthesize_cartridge(
     threads: usize,
     out_dir: &Path,
 ) -> Result<SynthReport, String> {
+    synthesize_cartridge_quiet(
+        spec_in,
+        basis,
+        uce,
+        harvest_model,
+        harvest_config,
+        threads,
+        out_dir,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_cartridge_quiet(
+    spec_in: &SynthSpec,
+    basis: &BasisBank,
+    uce: Option<&UceGemma>,
+    harvest_model: Option<&Path>,
+    harvest_config: Option<&Path>,
+    threads: usize,
+    out_dir: &Path,
+    quiet: bool,
+) -> Result<SynthReport, String> {
     let t_start = Instant::now();
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
 
@@ -1585,11 +1608,13 @@ pub fn synthesize_cartridge(
         } else {
             // Fallback when neither --uce-dir nor --harvest is given: pick two distinct voice axes.
             custom_pad_fallback = true;
-            eprintln!(
-                "inkpot synth: warning: uce-gemma not found (and --harvest not passed); \
-                 [+ GOLD]/[- ANTI-SLOP] dialogue samples and custom-pad phrases were ignored — \
-                 Custom pad fell back to fixed basis voice archetypes (anti_corporate_slop × archaic_literary)"
-            );
+            if !quiet && !crate::is_tui_stderr_suppressed() {
+                eprintln!(
+                    "inkpot synth: warning: uce-gemma not found (and --harvest not passed); \
+                     [+ GOLD]/[- ANTI-SLOP] dialogue samples and custom-pad phrases were ignored — \
+                     Custom pad fell back to fixed basis voice archetypes (anti_corporate_slop × archaic_literary)"
+                );
+            }
             let cx = basis.voices.values().next().cloned().unwrap_or_default();
             let cy = basis.voices.values().nth(1).cloned().unwrap_or_default();
             (cx, cy)
@@ -1603,10 +1628,12 @@ pub fn synthesize_cartridge(
     } else if uce.is_none()
         && (!spec.gold_replies().is_empty() || !spec.anti_slop_replies().is_empty())
     {
-        eprintln!(
-            "inkpot synth: warning: uce-gemma not found; [+ GOLD]/[- ANTI-SLOP] dialogue samples were ignored \
-             (static persona compiled from resting dials and explicit uce_pins only)"
-        );
+        if !quiet && !crate::is_tui_stderr_suppressed() {
+            eprintln!(
+                "inkpot synth: warning: uce-gemma not found; [+ GOLD]/[- ANTI-SLOP] dialogue samples were ignored \
+                 (static persona compiled from resting dials and explicit uce_pins only)"
+            );
+        }
     }
 
     let knobs_bytes = if !knob_tensors.is_empty() {
@@ -2060,9 +2087,11 @@ pub fn build_basis_bank(
         Ok(harvested)
     };
 
-    eprintln!(
-        "[build-basis] Harvesting 11 behavioral axes on trunk={trunk_norm} (threads={threads})..."
-    );
+    if !crate::is_tui_stderr_suppressed() {
+        eprintln!(
+            "[build-basis] Harvesting 11 behavioral axes on trunk={trunk_norm} (threads={threads})..."
+        );
+    }
     let mut axis_streams: BTreeMap<String, (Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>)> = BTreeMap::new();
     let mut bg_pool: Vec<Vec<Vec<f32>>> = Vec::new();
     for ap in &PAD_AND_RESTING_PROMPTS {
@@ -2085,10 +2114,14 @@ pub fn build_basis_bank(
             bg_pool.extend(neg_s.iter().cloned());
         }
         axis_streams.insert(ap.name.to_string(), (pos_s, neg_s));
-        eprintln!("  harvested axis {:?} ({:.1}s)", ap.name, t0.elapsed().as_secs_f64());
+        if !crate::is_tui_stderr_suppressed() {
+            eprintln!("  harvested axis {:?} ({:.1}s)", ap.name, t0.elapsed().as_secs_f64());
+        }
     }
 
-    eprintln!("[build-basis] Harvesting 8 voice-register archetypes on trunk={trunk_norm}...");
+    if !crate::is_tui_stderr_suppressed() {
+        eprintln!("[build-basis] Harvesting 8 voice-register archetypes on trunk={trunk_norm}...");
+    }
     let neutral_voice_sys = if is_base {
         "Respond in a plain, neutral, unmarked everyday voice."
     } else {
@@ -2107,7 +2140,9 @@ pub fn build_basis_bank(
             .collect();
         let s = harvest_or_cache(&format!("voice_{}", vs.name), &seqs, &ref_mini)?;
         voice_streams.insert(vs.name.to_string(), s);
-        eprintln!("  harvested voice {:?} ({:.1}s)", vs.name, t0.elapsed().as_secs_f64());
+        if !crate::is_tui_stderr_suppressed() {
+            eprintln!("  harvested voice {:?} ({:.1}s)", vs.name, t0.elapsed().as_secs_f64());
+        }
     }
 
     // Compile Tier-A (L9..23 attn.wo_ud) with per-layer Gram-Schmidt orthogonalization across:
@@ -2228,9 +2263,11 @@ pub fn build_basis_bank(
     // - On `--trunk instruct` (or if `--base-model` is explicitly passed), drop `ref_mini` first
     //   so RSS never holds two 26.4B mappings simultaneously.
     let turn_stem = if is_base && base_model.is_none() {
-        eprintln!(
-            "[build-basis] Harvesting & compiling neutral turn_stem directly on Base (scale={BASE_TURN_STEM_SCALE:.2}x)..."
-        );
+        if !crate::is_tui_stderr_suppressed() {
+            eprintln!(
+                "[build-basis] Harvesting & compiling neutral turn_stem directly on Base (scale={BASE_TURN_STEM_SCALE:.2}x)..."
+            );
+        }
         let ts = build_base_turn_stem_from_ref(&ref_mini, &cfg, &tok, &pool, streams_cache)?;
         drop(ref_mini);
         drop(st_mini);
@@ -2239,9 +2276,11 @@ pub fn build_basis_bank(
         drop(ref_mini);
         drop(st_mini);
         if let Some(base_path) = base_model {
-            eprintln!(
-                "[build-basis] Harvesting & compiling neutral turn_stem on Inkling-2-Mini-Base (scale={BASE_TURN_STEM_SCALE:.2}x)..."
-            );
+            if !crate::is_tui_stderr_suppressed() {
+                eprintln!(
+                    "[build-basis] Harvesting & compiling neutral turn_stem on Inkling-2-Mini-Base (scale={BASE_TURN_STEM_SCALE:.2}x)..."
+                );
+            }
             build_base_turn_stem(base_path, &cfg, &tok, &pool, streams_cache)?
         } else {
             BTreeMap::new()
@@ -2255,7 +2294,9 @@ pub fn build_basis_bank(
     let mut slop_baseline = Vec::new();
 
     if let Some(udir) = uce_dir {
-        eprintln!("[build-basis] Precomputing UceGemma archetype & axis prototypes...");
+        if !crate::is_tui_stderr_suppressed() {
+            eprintln!("[build-basis] Precomputing UceGemma archetype & axis prototypes...");
+        }
         let uce = UceGemma::load(udir)?;
         // Slop baseline sparse probs
         let slop_enc = uce.encode_texts(&super::uce::DEFAULT_SLOP_BASELINE);
@@ -2326,12 +2367,14 @@ pub fn build_basis_bank(
             ("max_voice_orth_cos".into(), format!("{max_voice_cos:.2e}")),
         ],
     )?;
-    eprintln!(
-        "[build-basis] Wrote {} ({:.2} MB) in {:.1}s (max_pad_cos={max_pad_cos:.2e}, max_voice_cos={max_voice_cos:.2e})",
-        out_path.display(),
-        bytes as f64 / (1024.0 * 1024.0),
-        t0.elapsed().as_secs_f64()
-    );
+    if !crate::is_tui_stderr_suppressed() {
+        eprintln!(
+            "[build-basis] Wrote {} ({:.2} MB) in {:.1}s (max_pad_cos={max_pad_cos:.2e}, max_voice_cos={max_voice_cos:.2e})",
+            out_path.display(),
+            bytes as f64 / (1024.0 * 1024.0),
+            t0.elapsed().as_secs_f64()
+        );
+    }
     Ok(bytes)
 }
 
@@ -2626,7 +2669,7 @@ fn build_base_turn_stem_from_ref(
         };
         let p_end = avg_dot(&y1, &end_a);
         let p_nl = avg_dot(&y2, &nl_a);
-        if layer == 23 {
+        if layer == 23 && !crate::is_tui_stderr_suppressed() {
             eprintln!(
                 "  [turn_stem L23] y1: end={p_end:+.3} start={:+.3} mid={:+.3} prose={:+.3} | y2: nl={p_nl:+.3} start={:+.3} mid={:+.3}",
                 avg_dot(&y1, &start_a),

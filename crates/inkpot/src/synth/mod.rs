@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use basis::BasisBank;
-use compile::{build_basis_bank, default_text_config, synthesize_cartridge};
+use compile::{build_basis_bank, default_text_config, synthesize_cartridge, synthesize_cartridge_quiet};
 use spec::SynthSpec;
 use uce::UceGemma;
 
@@ -109,6 +109,10 @@ pub fn find_basis() -> Option<PathBuf> {
 /// For `"base"`, searches `INKPOT_BASIS_BASE` and `inkpot-basis-base-v1.safetensors` paths first,
 /// falling back to `find_basis()` with a note if the Base-native basis bank is not installed yet.
 pub fn find_basis_for_trunk(trunk: &str) -> Option<PathBuf> {
+    find_basis_for_trunk_quiet(trunk, false)
+}
+
+pub fn find_basis_for_trunk_quiet(trunk: &str, quiet: bool) -> Option<PathBuf> {
     find_basis_for_trunk_with(
         trunk,
         std::env::var("INKPOT_BASIS_BASE").ok(),
@@ -116,6 +120,7 @@ pub fn find_basis_for_trunk(trunk: &str) -> Option<PathBuf> {
         std::env::var("HOME").ok().map(PathBuf::from),
         None,
         true,
+        quiet,
     )
 }
 
@@ -126,6 +131,7 @@ fn find_basis_for_trunk_with(
     home_dir: Option<PathBuf>,
     cwd: Option<&Path>,
     search_exe_and_manifest: bool,
+    quiet: bool,
 ) -> Option<PathBuf> {
     if trunk.trim().eq_ignore_ascii_case("base") {
         if let Some(p) = search_basis_candidates_with(
@@ -146,11 +152,13 @@ fn find_basis_for_trunk_with(
             cwd,
             search_exe_and_manifest,
         ) {
-            eprintln!(
-                "inkpot synth: note: Base-native basis bank (inkpot-basis-base-v1.safetensors) not found; \
-                 falling back to {}",
-                fallback.display()
-            );
+            if !quiet && !crate::is_tui_stderr_suppressed() {
+                eprintln!(
+                    "inkpot synth: note: Base-native basis bank (inkpot-basis-base-v1.safetensors) not found; \
+                     falling back to {}",
+                    fallback.display()
+                );
+            }
             return Some(fallback);
         }
         None
@@ -187,7 +195,7 @@ fn resolve_default_uce_dir() -> Option<PathBuf> {
 /// or `Ok(None)` if no basis bank is installed on disk yet.
 pub fn synthesize_in_process(spec_path: &Path, out_dir: &Path) -> Result<Option<String>, String> {
     let spec = SynthSpec::load(spec_path)?;
-    let Some(bpath) = find_basis_for_trunk(&spec.target_trunk) else {
+    let Some(bpath) = find_basis_for_trunk_quiet(&spec.target_trunk, true) else {
         return Ok(None);
     };
     let cfg = default_text_config();
@@ -196,7 +204,7 @@ pub fn synthesize_in_process(spec_path: &Path, out_dir: &Path) -> Result<Option<
         Some(d) => Some(UceGemma::load(&d)?),
         None => None,
     };
-    let rep = synthesize_cartridge(&spec, &basis, uce_loaded.as_ref(), None, None, 8, out_dir)?;
+    let rep = synthesize_cartridge_quiet(&spec, &basis, uce_loaded.as_ref(), None, None, 8, out_dir, true)?;
     Ok(Some(format!(
         "Synthesized {} ({:.0} ms; {:.1} MB adapter + {:.1} MB knobs{})",
         spec.id,
@@ -418,25 +426,25 @@ mod tests {
 
         // 1. No base basis present -> "base" falls back cleanly to instruct basis!
         assert_eq!(
-            find_basis_for_trunk_with("base", None, None, Some(home.clone()), Some(&cwd), false),
+            find_basis_for_trunk_with("base", None, None, Some(home.clone()), Some(&cwd), false, true),
             Some(cwd_inst.clone())
         );
         assert_eq!(
-            find_basis_for_trunk_with("instruct", None, None, Some(home.clone()), Some(&cwd), false),
+            find_basis_for_trunk_with("instruct", None, None, Some(home.clone()), Some(&cwd), false, true),
             Some(cwd_inst.clone())
         );
 
         // 2. ~/.inkpot/inkpot-basis-base-v1.safetensors takes precedence over fallback for "base"
         std::fs::write(&home_base, b"home-base").unwrap();
         assert_eq!(
-            find_basis_for_trunk_with("base", None, None, Some(home.clone()), Some(&cwd), false),
+            find_basis_for_trunk_with("base", None, None, Some(home.clone()), Some(&cwd), false, true),
             Some(home_base.clone())
         );
 
         // 3. ./artifacts/inkpot-basis-base-v1.safetensors beats ~/.inkpot
         std::fs::write(&cwd_base, b"cwd-base").unwrap();
         assert_eq!(
-            find_basis_for_trunk_with("base", None, None, Some(home.clone()), Some(&cwd), false),
+            find_basis_for_trunk_with("base", None, None, Some(home.clone()), Some(&cwd), false, true),
             Some(cwd_base.clone())
         );
 
@@ -451,6 +459,7 @@ mod tests {
                 Some(home.clone()),
                 Some(&cwd),
                 false,
+                true,
             ),
             Some(env_base)
         );
@@ -462,6 +471,7 @@ mod tests {
                 Some(home),
                 Some(&cwd),
                 false,
+                true,
             ),
             Some(env_inst)
         );
