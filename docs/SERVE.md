@@ -6,7 +6,8 @@ reuse, same-variant `B`-row decode batching, and `.inkpack` decoding); on Linux 
 exact pure-Rust CPU reference backend (`--backend ref`).
 
 It natively serves **`Inkling-2-Mini` (Instruct, recommended default)** and includes **experimental**
-support for **`Inkling-2-Mini-Base` (Base)** via `--trunk auto|instruct|base`. On Instruct, it renders the checkpoint's Jinja chat template
+support for **`Inkling-2-Mini-Base` (Base)** behind the explicit opt-in flag
+`--experimental-use-inkling-base` (with `--trunk auto|instruct|base`). On Instruct, it renders the checkpoint's Jinja chat template
 (`chat_template.jinja`) and parses `<think>` reasoning, text, and tool calls into OpenAI message
 parts; on Base, it formats plain dialogue (`User: ...` / `<Speaker>:`) with `<|endoftext|>` and a
 streaming stop-sequence backstop (`"\nUser:"` plus any client `"stop"` strings). Both trunks
@@ -26,7 +27,8 @@ inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors [--port 18
     [--idle-release <s>] [--max-lifetime <s>] [--pidfile <f>] [--record <dir>] \
     [--force-routes <routes.json>] [--abort-under 15] [--start-min 50] [--default-effort max] \
     [--slots 1] [--batch <slots>] [--mix-chunk 256] [--prefill-share 0.5] [--one-row-steps] \
-    [--trunk auto|instruct|base] [--edit <spec.json>] [--cartridge <dir>] [--characters <dir>]
+    [--trunk auto|instruct|base] [--experimental-use-inkling-base] \
+    [--edit <spec.json>] [--cartridge <dir>] [--characters <dir>]
 ```
 
 - **Loopback only:** binds `127.0.0.1:<port>` exclusively.
@@ -35,11 +37,13 @@ inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors [--port 18
   `--abort-under`%.
 - `--ckpt`: directory containing `tokenizer.json`, `config.json`, and (for Instruct)
   `chat_template.jinja` (defaults to the model file's parent directory).
-- `--trunk auto|instruct|base` (default **`auto`**): selects the prompt/decode trunk. `auto` chooses
-  `instruct` when `chat_template.jinja` exists in `--ckpt` and `base` (experimental) when it is
-  absent (as in `Inkling-2-Mini-Base`, emitting an experimental notice on stderr). `GET /health`
-  reports `"trunk": "instruct" | "base"`. When `--model-id` is omitted, it defaults to
-  `inkling-2-mini` on Instruct and `inkling-2-mini-base` on Base.
+- `--trunk auto|instruct|base` (default **`auto`**) & `--experimental-use-inkling-base`: selects
+  the prompt/decode trunk. `auto` chooses `instruct` when `chat_template.jinja` exists in `--ckpt`
+  and `base` (experimental) when it is absent (as in `Inkling-2-Mini-Base`). Serving a Base trunk
+  (via `--trunk base` or `--trunk auto` detecting a Base checkpoint without `chat_template.jinja`)
+  requires explicitly passing **`--experimental-use-inkling-base`** (and emits an experimental
+  notice on stderr). `GET /health` reports `"trunk": "instruct" | "base"`. When `--model-id` is
+  omitted, it defaults to `inkling-2-mini` on Instruct and `inkling-2-mini-base` on Base.
 - `--max-ctx`: maximum sequence positions per session (prompt + completion). When omitted on macOS
   Metal, auto-scales with physical RAM (`16384` under `20 GiB`, `32768` at `>= 20 GiB`, `65536` at
   `>= 28 GiB`, `131072` at `>= 48 GiB`, fallback `8192`). With `--kv half`, each allocated session
@@ -227,7 +231,7 @@ All text configuration is read directly from the checkpoint directory: `tokenize
     drift). Even at `none`, the model may emit a brief thinking block.
   - **Verification:** `inkpot prompt-check --ckpt <dir>` verifies template rendering and round-trip /
     incremental tokenization against saved fixtures (`crates/inkpot/fixtures/serve/prompt-cases.json`).
-- **Base trunk — experimental (`--trunk base`, or `--trunk auto` without `chat_template.jinja`):**
+- **Base trunk — experimental (`--experimental-use-inkling-base` with `--trunk base`, or `--trunk auto` without `chat_template.jinja`):**
   - **Plain-dialogue formatting (`format_base_prompt()` in `serve/mod.rs`):** joins leading `system`
     messages at the top (separated by `\n\n`), formats each `user` message as `User: <content>\n`
     and each `assistant` message as `<Speaker>: <content>\n` (sanitizing `<Speaker>` to collapse
@@ -375,7 +379,8 @@ wired memory during a request is `19.55 GiB` (`16.70 GiB` packed weights + sessi
 ```bash
 inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors --backend ref \
     [--port 18431] [--ckpt <dir>] [--max-ctx 8192] [--threads 16] [--chunk 64] \
-    [--trunk auto|instruct|base] [--edit <spec.json>] [--cartridge <dir>] [--characters <dir>] \
+    [--trunk auto|instruct|base] [--experimental-use-inkling-base] \
+    [--edit <spec.json>] [--cartridge <dir>] [--characters <dir>] \
     [--model-id inkling-2-mini] [--max-lifetime <s>] [--pidfile <f>] \
     [--record <dir>] [--sampler f32|exact] [--keepalive <s>]
 ```

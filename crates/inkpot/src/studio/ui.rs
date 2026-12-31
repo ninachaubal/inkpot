@@ -117,25 +117,33 @@ fn render_header(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         theme::muted()
     };
+    let show_trunk_badge = app.experimental_base || app.server_trunk == "base";
     let (trunk_txt, trunk_st) = if app.server_trunk == "base" {
         (" BASE (experimental) ", theme::badge_coral_soft())
     } else {
         (" INSTRUCT ", theme::badge_mint_soft())
     };
     let brand_w: usize = 9; // "● inkpot "
-    let badge_w: usize = trunk_txt.chars().count();
+    let badge_w: usize = if show_trunk_badge {
+        trunk_txt.chars().count()
+    } else {
+        0
+    };
     let sep_w: usize = 4; // " // "
     let left_line = if (left_avail_w as usize) > brand_w + badge_w + sep_w + 1 {
         let id_budget = (left_avail_w as usize).saturating_sub(brand_w + badge_w + sep_w);
         let shown_id = truncate_chars(&char_id, id_budget);
-        Line::from(vec![
+        let mut spans = vec![
             Span::styled("● ", theme::mint()),
             Span::styled("inkpot ", theme::text_bold()),
-            Span::styled(trunk_txt, trunk_st),
-            Span::styled(" // ", theme::faint()),
-            Span::styled(shown_id, id_style),
-        ])
-    } else if (left_avail_w as usize) >= brand_w + badge_w {
+        ];
+        if show_trunk_badge {
+            spans.push(Span::styled(trunk_txt, trunk_st));
+        }
+        spans.push(Span::styled(" // ", theme::faint()));
+        spans.push(Span::styled(shown_id, id_style));
+        Line::from(spans)
+    } else if show_trunk_badge && (left_avail_w as usize) >= brand_w + badge_w {
         Line::from(vec![
             Span::styled("● ", theme::mint()),
             Span::styled("inkpot ", theme::text_bold()),
@@ -1917,6 +1925,9 @@ fn render_character_left(f: &mut Frame, area: Rect, app: &mut App) {
                         },
                     ),
                 ]));
+                if !app.experimental_base {
+                    lines.push(Line::from(""));
+                }
             }
             LeftItem::Trunk => {
                 let is_base = app.spec.target_trunk == "base";

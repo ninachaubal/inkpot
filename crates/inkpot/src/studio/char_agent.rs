@@ -185,6 +185,15 @@ pub fn build_char_agent_system_prompt_with_workspace(
     workspace: &Path,
     allow_workspace_tools: bool,
 ) -> String {
+    build_char_agent_system_prompt_for(workspace, allow_workspace_tools, false)
+}
+
+/// Build Inkblot's 100% static system prompt with explicit `experimental_base` mode.
+pub fn build_char_agent_system_prompt_for(
+    workspace: &Path,
+    allow_workspace_tools: bool,
+    _experimental_base: bool,
+) -> String {
     let base = build_char_agent_system_prompt();
     if allow_workspace_tools {
         format!(
@@ -205,17 +214,63 @@ pub fn char_agent_all_tool_schemas(
     tools: &ToolRegistry,
     allow_workspace_tools: bool,
 ) -> Vec<Value> {
-    let mut schemas = char_agent_tool_schemas();
+    char_agent_all_tool_schemas_for(tools, allow_workspace_tools, false)
+}
+
+/// Combined OpenAI tool schemas for Inkblot (`^W`) with explicit `experimental_base` mode.
+pub fn char_agent_all_tool_schemas_for(
+    tools: &ToolRegistry,
+    allow_workspace_tools: bool,
+    experimental_base: bool,
+) -> Vec<Value> {
+    let mut schemas = char_agent_tool_schemas_for(experimental_base);
     if allow_workspace_tools {
         schemas.extend(tools.workspace_tool_schemas());
     }
     schemas
 }
 
-/// OpenAI function-tool schemas for all 12 Inkblot sculpting tools.
+/// OpenAI function-tool schemas for all 12 Inkblot sculpting tools (default Instruct-only mode).
 pub fn char_agent_tool_schemas() -> Vec<Value> {
+    char_agent_tool_schemas_for(false)
+}
+
+/// OpenAI function-tool schemas for all 12 Inkblot sculpting tools.
+/// When `experimental_base` is `false`, `"target_trunk"` is omitted from `new_character` and
+/// `set_identity` so Inkblot targets Instruct cleanly without exposing Base-trunk knobs.
+pub fn char_agent_tool_schemas_for(experimental_base: bool) -> Vec<Value> {
     let all_axes: Vec<Value> = ALL_BASIS_AXES.iter().map(|s| json!(s)).collect();
     let archetypes: Vec<Value> = VOICE_ARCHETYPES.iter().map(|s| json!(s)).collect();
+
+    let mut new_char_props = json!({
+        "name": { "type": "string", "description": "Human display name for the new character" },
+        "id": { "type": "string", "description": "Optional cartridge directory ID (defaults to slugified name)" },
+        "description": { "type": "string", "description": "Concise character overview" }
+    });
+    if experimental_base {
+        new_char_props["target_trunk"] = json!({
+            "type": "string",
+            "enum": ["instruct", "base"],
+            "description": "Target Inkling trunk (defaults to current trunk or \"instruct\")"
+        });
+    }
+
+    let mut set_id_props = json!({
+        "name": { "type": "string", "description": "Human display name" },
+        "id": { "type": "string", "description": "Cartridge directory ID (auto-slugified to a-z0-9_)" },
+        "description": { "type": "string", "description": "Concise character overview" },
+        "reset": { "type": "boolean", "description": "If true, start from a fresh blank CharacterSpec before applying these identity fields" }
+    });
+    let set_id_desc = if experimental_base {
+        set_id_props["target_trunk"] = json!({
+            "type": "string",
+            "enum": ["instruct", "base"],
+            "description": "Target Inkling trunk (\"instruct\" for Inkling-2-Mini Instruct; \"base\" for Inkling-2-Mini-Base with neutral turn_stem; legacy alias \"mini\" maps to \"instruct\")"
+        });
+        "Update the active character's identity fields (name, slugified id, description, target_trunk). Set reset=true to wipe anchors/pins/world/dials like new_character."
+    } else {
+        "Update the active character's identity fields (name, slugified id, description). Set reset=true to wipe anchors/pins/world/dials like new_character."
+    };
 
     vec![
         json!({
@@ -237,12 +292,7 @@ pub fn char_agent_tool_schemas() -> Vec<Value> {
                 "description": "Start a brand-new blank CharacterSpec from scratch (clears previous anchors, UCE pins, world, custom pad, and resets dials to 0.0 without touching the previous character on disk). Call this FIRST whenever creating a new character.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "Human display name for the new character" },
-                        "id": { "type": "string", "description": "Optional cartridge directory ID (defaults to slugified name)" },
-                        "description": { "type": "string", "description": "Concise character overview" },
-                        "target_trunk": { "type": "string", "enum": ["instruct", "base"], "description": "Target Inkling trunk (defaults to current trunk or \"instruct\")" }
-                    },
+                    "properties": new_char_props,
                     "required": ["name"]
                 }
             }
@@ -251,16 +301,10 @@ pub fn char_agent_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "set_identity",
-                "description": "Update the active character's identity fields (name, slugified id, description, target_trunk). Set reset=true to wipe anchors/pins/world/dials like new_character.",
+                "description": set_id_desc,
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "Human display name" },
-                        "id": { "type": "string", "description": "Cartridge directory ID (auto-slugified to a-z0-9_)" },
-                        "description": { "type": "string", "description": "Concise character overview" },
-                        "target_trunk": { "type": "string", "enum": ["instruct", "base"], "description": "Target Inkling trunk (\"instruct\" for Inkling-2-Mini Instruct; \"base\" for Inkling-2-Mini-Base with neutral turn_stem; legacy alias \"mini\" maps to \"instruct\")" },
-                        "reset": { "type": "boolean", "description": "If true, start from a fresh blank CharacterSpec before applying these identity fields" }
-                    }
+                    "properties": set_id_props
                 }
             }
         }),
@@ -417,12 +461,25 @@ pub fn char_agent_tool_schemas() -> Vec<Value> {
     ]
 }
 
-/// Execute one Inkblot tool synchronously against `&mut CharacterSpec` + UCE concepts.
+/// Execute one Inkblot tool synchronously against `&mut CharacterSpec` + UCE concepts
+/// (default Instruct-only mode).
 pub fn execute_char_tool(
     spec: &mut CharacterSpec,
     concepts: &[(usize, String)],
     name: &str,
     arguments_json: &str,
+) -> ToolExecOutcome {
+    execute_char_tool_for(spec, concepts, name, arguments_json, false)
+}
+
+/// Execute one Inkblot tool synchronously against `&mut CharacterSpec` + UCE concepts with
+/// explicit `experimental_base` mode.
+pub fn execute_char_tool_for(
+    spec: &mut CharacterSpec,
+    concepts: &[(usize, String)],
+    name: &str,
+    arguments_json: &str,
+    experimental_base: bool,
 ) -> ToolExecOutcome {
     let args: Value = if arguments_json.trim().is_empty() {
         json!({})
@@ -448,8 +505,8 @@ pub fn execute_char_tool(
             trigger_synthesize: false,
             is_error: false,
         },
-        "new_character" => exec_new_character(spec, &args),
-        "set_identity" => exec_set_identity(spec, &args),
+        "new_character" => exec_new_character(spec, &args, experimental_base),
+        "set_identity" => exec_set_identity(spec, &args, experimental_base),
         "set_world" => exec_set_world(spec, &args),
         "set_dials" => exec_set_dials(spec, &args),
         "add_dialogue_anchor" => exec_add_dialogue_anchor(spec, &args),
@@ -461,6 +518,9 @@ pub fn execute_char_tool(
         "synthesize_character" => {
             if spec.id.trim().is_empty() {
                 spec.id = slugify_id(&spec.name);
+            }
+            if !experimental_base && spec.target_trunk == "base" {
+                spec.target_trunk = "instruct".into();
             }
             ToolExecOutcome {
                 json_result: json!({
@@ -480,7 +540,11 @@ pub fn execute_char_tool(
     }
 }
 
-fn exec_new_character(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome {
+fn exec_new_character(
+    spec: &mut CharacterSpec,
+    args: &Value,
+    experimental_base: bool,
+) -> ToolExecOutcome {
     let name = args
         .get("name")
         .and_then(Value::as_str)
@@ -492,15 +556,29 @@ fn exec_new_character(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome
     let trunk = if let Some(t) = args.get("target_trunk").and_then(Value::as_str) {
         match t.trim().to_ascii_lowercase().as_str() {
             "instruct" | "mini" => "instruct".to_string(),
-            "base" => "base".to_string(),
+            "base" => {
+                if experimental_base {
+                    "base".to_string()
+                } else {
+                    return ToolExecOutcome::err(
+                        "new_character",
+                        "only Instruct trunk is enabled; launch inkpot studio with --experimental-use-inkling-base to target Inkling-2-Mini-Base",
+                    );
+                }
+            }
             _ => {
+                let expected = if experimental_base {
+                    "\"instruct\" or \"base\""
+                } else {
+                    "\"instruct\""
+                };
                 return ToolExecOutcome::err(
                     "new_character",
-                    format!("invalid target_trunk {t:?}; expected \"instruct\" or \"base\""),
+                    format!("invalid target_trunk {t:?}; expected {expected}"),
                 );
             }
         }
-    } else if spec.target_trunk == "base" {
+    } else if experimental_base && spec.target_trunk == "base" {
         "base".to_string()
     } else {
         "instruct".to_string()
@@ -544,17 +622,35 @@ fn exec_new_character(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome
     }
 }
 
-fn exec_set_identity(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome {
+fn exec_set_identity(
+    spec: &mut CharacterSpec,
+    args: &Value,
+    experimental_base: bool,
+) -> ToolExecOutcome {
     let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
     let mut updated = Vec::new();
     let parsed_trunk = if let Some(trunk) = args.get("target_trunk").and_then(Value::as_str) {
         let t = match trunk.trim().to_ascii_lowercase().as_str() {
             "instruct" | "mini" => "instruct".to_string(),
-            "base" => "base".to_string(),
+            "base" => {
+                if experimental_base {
+                    "base".to_string()
+                } else {
+                    return ToolExecOutcome::err(
+                        "set_identity",
+                        "only Instruct trunk is enabled; launch inkpot studio with --experimental-use-inkling-base to target Inkling-2-Mini-Base",
+                    );
+                }
+            }
             _ => {
+                let expected = if experimental_base {
+                    "\"instruct\" or \"base\" (legacy alias \"mini\")"
+                } else {
+                    "\"instruct\""
+                };
                 return ToolExecOutcome::err(
                     "set_identity",
-                    format!("invalid target_trunk {trunk:?}; expected \"instruct\" or \"base\" (legacy alias \"mini\")"),
+                    format!("invalid target_trunk {trunk:?}; expected {expected}"),
                 );
             }
         };
@@ -566,7 +662,11 @@ fn exec_set_identity(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome 
     if reset {
         let prev_trunk = spec.target_trunk.clone();
         let mut fresh = CharacterSpec::default();
-        fresh.target_trunk = prev_trunk;
+        fresh.target_trunk = if experimental_base {
+            prev_trunk
+        } else {
+            "instruct".into()
+        };
         *spec = fresh;
         updated.push("reset");
     }
@@ -595,10 +695,12 @@ fn exec_set_identity(spec: &mut CharacterSpec, args: &Value) -> ToolExecOutcome 
     }
 
     if updated.is_empty() {
-        return ToolExecOutcome::err(
-            "set_identity",
-            "provide at least one of name, id, description, target_trunk",
-        );
+        let msg = if experimental_base {
+            "provide at least one of name, id, description, target_trunk"
+        } else {
+            "provide at least one of name, id, description"
+        };
+        return ToolExecOutcome::err("set_identity", msg);
     }
 
     let summary = if updated.contains(&"name") {
@@ -1329,30 +1431,43 @@ mod tests {
             r#"{"target_trunk":"giant"}"#,
         );
         assert!(bad_trunk.is_error && !bad_trunk.mutated_spec);
-        let r2 = execute_char_tool(
+        // By default (experimental_base = false), "base" is rejected cleanly
+        let blocked_base = execute_char_tool(
+            &mut spec,
+            &concepts,
+            "set_identity",
+            r#"{"target_trunk":"base"}"#,
+        );
+        assert!(blocked_base.is_error && !blocked_base.mutated_spec);
+        assert!(blocked_base.json_result.contains("--experimental-use-inkling-base"));
+        // With experimental_base = true, "base" is accepted
+        let r2 = execute_char_tool_for(
             &mut spec,
             &concepts,
             "set_identity",
             r#"{"name":"Captain Maren","id":"Captain Maren!!","description":"North Sea harbor pilot","target_trunk":"base"}"#,
+            true,
         );
         assert!(!r2.is_error && r2.mutated_spec);
         assert_eq!(spec.name, "Captain Maren");
         assert_eq!(spec.id, "captain_maren");
         assert_eq!(spec.description, "North Sea harbor pilot");
         assert_eq!(spec.target_trunk, "base");
-        let r2_mini = execute_char_tool(
+        let r2_mini = execute_char_tool_for(
             &mut spec,
             &concepts,
             "set_identity",
             r#"{"target_trunk":"mini"}"#,
+            true,
         );
         assert!(!r2_mini.is_error && r2_mini.mutated_spec);
         assert_eq!(spec.target_trunk, "instruct");
-        let r2_inst = execute_char_tool(
+        let r2_inst = execute_char_tool_for(
             &mut spec,
             &concepts,
             "set_identity",
             r#"{"target_trunk":"instruct"}"#,
+            true,
         );
         assert!(!r2_inst.is_error && r2_inst.mutated_spec);
         assert_eq!(spec.target_trunk, "instruct");

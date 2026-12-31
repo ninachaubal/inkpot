@@ -41,18 +41,21 @@ const USAGE: &str = "\
 usage:
   inkpot studio [<model.safetensors>] [--characters <dir>] [--workspace <dir>] [--allow-bash]
                 [--agent-workspace-tools]
-                [--server http://127.0.0.1:18431] [--trunk auto|instruct|base]
+                [--server http://127.0.0.1:18431]
                 [--agent-server http://127.0.0.1:18432] [--agent-model inkling-2-mini]
                 [--ckpt <dir>] [--pack <f>|--no-pack] [--kv half|f32] [--max-ctx <auto>]
                 [--no-spec] [--mtp <mtp.safetensors>]
                 [--default-effort low|minimal|medium|high|max|<0..1>]
                 [--backend metal|ref] [--threads 12]
                 [--dump-screens <out_dir>]
+                [--experimental-use-inkling-base [--trunk auto|instruct|base]]
 
   Launch the inkpot character studio TUI (Chat <-> Character, 3+1 2D XY pad,
   A/B Audition Split, Inkblot (^W) character creator agent, workspace coding tools,
   live cartridge synthesis & export).
-  - With --trunk auto|instruct|base: forwards trunk mode to the embedded server (default: auto).
+  - With --experimental-use-inkling-base [--trunk auto|instruct|base]: opt in to experimental
+    Inkling-2-Mini-Base (raw Base trunk) support, showing the Target Trunk editor in Character
+    and enabling Base trunk in the embedded server and Inkblot.
   - With --agent-server <url> [--agent-model <id>]: routes Inkblot (^W) requests to a local
     OpenAI-compatible HTTP server (http://host:port or http://host:port/v1, plain HTTP /
     no auth; e.g. a second `inkpot serve`, `llama-server`, or `vLLM`). Without --agent-server
@@ -85,6 +88,7 @@ pub struct Args {
     pub agent_workspace_tools: bool,
     pub server: Option<String>,
     pub trunk: String,
+    pub experimental_base: bool,
     pub agent_server: Option<String>,
     pub agent_model: String,
     pub agent_model_explicit: bool,
@@ -117,7 +121,13 @@ pub fn default_studio_max_ctx() -> usize {
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut f = crate::serve::Flags::parse(
         args,
-        &["no-pack", "no-spec", "allow-bash", "agent-workspace-tools"],
+        &[
+            "no-pack",
+            "no-spec",
+            "allow-bash",
+            "agent-workspace-tools",
+            "experimental-use-inkling-base",
+        ],
     )?;
     let model = match f.positional.as_slice() {
         [] => None,
@@ -141,6 +151,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         agent_workspace_tools: f.switch("agent-workspace-tools"),
         server: f.take("server"),
         trunk: f.take("trunk").unwrap_or_else(|| "auto".into()),
+        experimental_base: f.switch("experimental-use-inkling-base"),
         agent_server: f.take("agent-server"),
         agent_model,
         agent_model_explicit,
@@ -158,6 +169,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     };
     f.done()?;
     crate::serve::Trunk::validate_flag(&a.trunk)?;
+    if a.trunk.trim().eq_ignore_ascii_case("base") {
+        crate::serve::require_experimental_base(crate::serve::Trunk::Base, a.experimental_base)?;
+    }
     if a.no_pack && a.pack.is_some() {
         return Err("--pack and --no-pack together".into());
     }
@@ -209,6 +223,12 @@ pub fn run(a: &Args) -> Result<bool, String> {
         let c = Client::from_url_for("--server", url)?;
         eprintln!("studio: connecting to {}", c.base_url());
         let h = c.health()?;
+        if h.trunk.trim().eq_ignore_ascii_case("base") {
+            crate::serve::require_experimental_base(
+                crate::serve::Trunk::Base,
+                a.experimental_base,
+            )?;
+        }
         eprintln!(
             "studio: connected ({}, backend={}, {} character(s))",
             h.model,
@@ -229,7 +249,8 @@ pub fn run(a: &Args) -> Result<bool, String> {
     let mut app = App::new(client, a.characters.clone(), a.workspace.clone())
         .with_max_ctx(a.max_ctx)
         .with_allow_bash(a.allow_bash)
-        .with_agent_workspace_tools(a.agent_workspace_tools);
+        .with_agent_workspace_tools(a.agent_workspace_tools)
+        .with_experimental_base(a.experimental_base);
     if let Some(ref url) = a.agent_server {
         let ac = Client::from_url_for("--agent-server", url)?;
         eprintln!(
@@ -288,6 +309,7 @@ fn launch_in_process_server(a: &Args, model_path: &std::path::Path) -> Result<st
         one_row_steps: false,
         default_effort: crate::serve::api::DefaultEffort::parse(&a.default_effort)?,
         trunk: a.trunk.clone(),
+        experimental_base: a.experimental_base,
         edit: None,
         cartridge: None,
         characters: Some(a.characters.clone()),
@@ -324,6 +346,7 @@ fn launch_in_process_server(a: &Args, model_path: &std::path::Path) -> Result<st
         threads: a.threads,
         chunk: 64,
         trunk: a.trunk.clone(),
+        experimental_base: a.experimental_base,
         edit: None,
         cartridge: None,
         characters: Some(a.characters.clone()),

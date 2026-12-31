@@ -174,10 +174,10 @@ Select a character via `"model": "orbital_salvage_engineer"` and steer pads per 
 
 **Instruct (`Inkling-2-Mini`) is the recommended default for everyday use:** it supports full chat formatting, `<think>` Mind steering, native tool calling for Inkblot (`^W`) and `^L` workspace tools, and clean turn termination out of the box.
 
-`inkpot` also includes **experimental** native support for the unaligned raw base checkpoint **`thinkingmachines/Inkling-2-Mini-Base`** (zero RLHF priors, plain-dialogue mode):
+`inkpot` also includes **experimental** native support for the unaligned raw base checkpoint **`thinkingmachines/Inkling-2-Mini-Base`** (zero RLHF priors, plain-dialogue mode), gated behind the explicit opt-in flag **`--experimental-use-inkling-base`** across `inkpot serve`, `inkpot studio`, and `inkpot synth` (including `--build-basis`) so default workflows stay 100% clean and Instruct-focused:
 - **Dedicated Base basis bank:** `artifacts/inkpot-basis-base-v1.safetensors` (`7.99 MiB`) is harvested natively on `Inkling-2-Mini-Base` in plain-dialogue format (`User: ...` / `<Speaker>:`), with `thinking_economy` mapped to response verbosity (`Expansive ↔ Concise`) and calibrated low-entropy gains (`0.65×` static persona / `0.55×` live knobs).
-- **Zero-step `0.75×` `turn_stem`:** when synthesizing with `--trunk base` (or `"target_trunk": "base"` in `spec.json` / Studio), `inkpot synth` folds a neutral `0.75×` `<|endoftext|>` turn-termination LoRA (`turn_stem`) on coda layers `L18..23` alongside streaming stop-sequence backstops (`"\nUser:"`, `"\nHuman:"`, `"\n<Speaker>:"`, and OpenAI `"stop"`).
-- **Dialogue-only trade-offs:** raw Base has no `<think>` channel and no native tool calling (`^L` workspace tools are disabled; `^W` Inkblot requires pairing with an external Instruct server via `--agent-server`). Studio labels active Base trunks as `BASE (experimental)` / `Base (experimental)`, and CLI `serve`/`synth` emit an experimental notice on stderr.
+- **Zero-step `0.75×` `turn_stem`:** when synthesizing with `--experimental-use-inkling-base --trunk base` (or `"target_trunk": "base"` in `spec.json` / Studio with `--experimental-use-inkling-base`), `inkpot synth` folds a neutral `0.75×` `<|endoftext|>` turn-termination LoRA (`turn_stem`) on coda layers `L18..23` alongside streaming stop-sequence backstops (`"\nUser:"`, `"\nHuman:"`, `"\n<Speaker>:"`, and OpenAI `"stop"`).
+- **Dialogue-only trade-offs:** raw Base has no `<think>` channel and no native tool calling (`^L` workspace tools are disabled; `^W` Inkblot requires pairing with an external Instruct server via `--agent-server`). With `--experimental-use-inkling-base`, Studio enables the `Trunk` selector on the Character sheet, labels active Base trunks as `BASE (experimental)` / `Base (experimental)`, and allows targeting `"base"` in Inkblot; CLI `serve`/`synth` emit an experimental notice on stderr. Without the flag, legacy `"base"` characters in `~/.inkpot/characters/` still load, display, switch, and `[d]`-delete cleanly (and normalize to `"instruct"` if re-synthesized in Studio).
 
 ```bash
 # Download & optionally .inkpack-compress Inkling-2-Mini-Base (~2.11 GiB, ~26.5–29.3 tok/s on Metal)
@@ -188,11 +188,12 @@ huggingface-cli download thinkingmachines/Inkling-2-Mini-Base --local-dir ~/mode
 cp artifacts/inkpot-basis-base-v1.safetensors ~/.inkpot/inkpot-basis-base-v1.safetensors
 ./target/release/inkpot synth \
   --spec examples/characters/noir_detective/spec.json \
-  --trunk base --out ~/.inkpot/characters-base/noir_detective
+  --experimental-use-inkling-base --trunk base \
+  --out ~/.inkpot/characters-base/noir_detective
 
 # Serve or launch Studio on Base (--trunk auto detects missing chat_template.jinja)
 ./target/release/inkpot studio ~/models/Inkling-2-Mini-Base/model-00001-of-00001.safetensors \
-  --trunk auto --characters ~/.inkpot/characters-base \
+  --experimental-use-inkling-base --trunk auto --characters ~/.inkpot/characters-base \
   --agent-server http://127.0.0.1:18432 --agent-model inkling-2-mini  # optional external Inkblot
 ```
 

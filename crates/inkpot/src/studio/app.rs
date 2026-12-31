@@ -18,8 +18,8 @@ use crate::synth::uce::{
 };
 
 use super::char_agent::{
-    AgentTurn, MAX_AGENT_TOOL_ROUNDS, build_char_agent_system_prompt_with_workspace,
-    char_agent_all_tool_schemas, execute_char_tool,
+    AgentTurn, MAX_AGENT_TOOL_ROUNDS, build_char_agent_system_prompt_for,
+    char_agent_all_tool_schemas_for, execute_char_tool_for,
 };
 use super::client::{
     ChatMsg, Client, ModelInfo, StreamChatReq, StreamEvent, StreamLane, ToolCallRecord,
@@ -734,6 +734,7 @@ pub struct App {
     // Server & characters
     pub client: Option<Client>,
     pub server_trunk: String,
+    pub experimental_base: bool,
     pub server_max_ctx: usize,
     pub health_characters: Vec<String>,
     pub agent_client: Option<Client>,
@@ -835,6 +836,12 @@ impl App {
         self
     }
 
+    pub fn with_experimental_base(mut self, allow: bool) -> Self {
+        self.experimental_base = allow;
+        self.clamp_char_cursors();
+        self
+    }
+
     pub fn with_agent_server(mut self, client: Client, model: String) -> Self {
         self.agent_client = Some(client);
         self.agent_model = if model.trim().is_empty() {
@@ -914,6 +921,7 @@ impl App {
             show_thinking: false,
             client,
             server_trunk: "instruct".into(),
+            experimental_base: false,
             server_max_ctx: 8192,
             health_characters: Vec::new(),
             agent_client: None,
@@ -1897,16 +1905,21 @@ impl App {
     }
 
     fn agent_fixed_overhead_chars(&self) -> usize {
-        let sys_chars = build_char_agent_system_prompt_with_workspace(
+        let sys_chars = build_char_agent_system_prompt_for(
             &self.tools.workspace,
             self.agent_workspace_tools,
+            self.experimental_base,
         )
         .len()
             + 24;
-        let tools_chars: usize = char_agent_all_tool_schemas(&self.tools, self.agent_workspace_tools)
-            .iter()
-            .map(|v| v.to_string().len())
-            .sum();
+        let tools_chars: usize = char_agent_all_tool_schemas_for(
+            &self.tools,
+            self.agent_workspace_tools,
+            self.experimental_base,
+        )
+        .iter()
+        .map(|v| v.to_string().len())
+        .sum();
         sys_chars.saturating_add(tools_chars)
     }
 
@@ -1957,9 +1970,10 @@ impl App {
         let mut out = Vec::with_capacity(self.agent_turns.len().saturating_sub(start) + 1);
         out.push(ChatMsg::simple(
             "system",
-            build_char_agent_system_prompt_with_workspace(
+            build_char_agent_system_prompt_for(
                 &self.tools.workspace,
                 self.agent_workspace_tools,
+                self.experimental_base,
             ),
         ));
         for (offset, t) in self.agent_turns[start..].iter().enumerate() {
@@ -2094,7 +2108,11 @@ impl App {
             temperature: 0.7,
             max_tokens: Some(4096),
             seed: None,
-            tools: char_agent_all_tool_schemas(&self.tools, self.agent_workspace_tools),
+            tools: char_agent_all_tool_schemas_for(
+                &self.tools,
+                self.agent_workspace_tools,
+                self.experimental_base,
+            ),
         };
         let bg = self.bg_tx.clone();
         std::thread::spawn(move || {
@@ -2811,13 +2829,22 @@ impl App {
 
     fn launch_synthesize_inner(&mut self, char_id: String, stay_in_char: bool) {
         self.spec.id = char_id.clone();
+        let mut normalized_base = false;
+        if !self.experimental_base && self.spec.target_trunk == "base" {
+            self.spec.target_trunk = "instruct".into();
+            normalized_base = true;
+        }
         let char_dir = self.characters_dir.join(&char_id);
         let spec = self.spec.clone();
         let client = self.client.clone();
         let tx = self.bg_tx.clone();
         self.synthesizing = true;
         self.synth_stay_in_char = stay_in_char;
-        self.status_msg = Some(format!("Synthesizing {char_id}..."));
+        self.status_msg = Some(if normalized_base {
+            format!("Synthesizing {char_id} (normalized target_trunk -> instruct)...")
+        } else {
+            format!("Synthesizing {char_id}...")
+        });
         std::thread::spawn(move || {
             let res = synthesize_character(&char_dir, &spec).and_then(|outcome| {
                 let mut models = Vec::new();
@@ -2977,8 +3004,10 @@ impl App {
             LeftItem::Name,
             LeftItem::Id,
             LeftItem::Description,
-            LeftItem::Trunk,
         ];
+        if self.experimental_base {
+            items.push(LeftItem::Trunk);
+        }
         for (k, _, _, _) in CORE_DIALS {
             items.push(LeftItem::Dial(k));
         }
@@ -3032,6 +3061,9 @@ impl App {
                 EditTarget::Description,
             ),
             LeftItem::Trunk => {
+                if !self.experimental_base {
+                    return;
+                }
                 self.spec.target_trunk = if self.spec.target_trunk == "base" {
                     "instruct".into()
                 } else {
@@ -3540,11 +3572,12 @@ impl App {
                                         ));
                                         continue;
                                     }
-                                    let outcome = execute_char_tool(
+                                    let outcome = execute_char_tool_for(
                                         &mut self.spec,
                                         &concepts_snapshot,
                                         &tc.name,
                                         &tc.arguments,
+                                        self.experimental_base,
                                     );
                                     if outcome.mutated_spec {
                                         self.just_synthesized_id = None;

@@ -284,7 +284,7 @@ fn character_workbench_editing_and_export_modal_real_export() {
     }
     crate::export::write_safetensors(&char_dir.join("knobs.safetensors"), &knob_entries, &[]).unwrap();
 
-    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    let mut app = App::new(None, chars_dir.clone(), dir.clone()).with_experimental_base(true);
     assert_eq!(app.active_character_id(), "vex");
 
     // Edit dial on Character workbench
@@ -450,7 +450,8 @@ fn p4_mouse_first_character_sliders_toggles_anchor_delete_and_focus_persistence(
     assert_eq!(app.spec.dial("warmth"), 2.0);
     app.on_mouse(mouse_up(warmth_rect.x + warmth_rect.width - 1, warmth_rect.y));
 
-    // 2. Clicking Trunk, FourthWall, Agent Policy, V2 Fields toggles them directly
+    // 2. Clicking Trunk (when experimental_base is enabled), FourthWall, Agent Policy, V2 Fields toggles them directly
+    app.experimental_base = true;
     let click_left = |app: &mut App, target: LeftItem| {
         let _ = render_to_buffer(app, DUMP_COLS, DUMP_ROWS).unwrap();
         let rect = app
@@ -1235,6 +1236,7 @@ fn end_to_end_studio_with_in_process_refserver_and_live_reload() {
         threads: 1,
         chunk: 16,
         trunk: "instruct".into(),
+        experimental_base: false,
         edit: None,
         cartridge: None,
         characters: Some(chars_dir.clone()),
@@ -2063,8 +2065,26 @@ fn p6_tools_modal_presets_and_char_agent_workspace_tools_loopback() {
 
 #[test]
 fn studio_cli_parses_trunk_and_agent_server_flags() {
+    // `--trunk base` without `--experimental-use-inkling-base` is rejected cleanly.
+    let blocked_args: Vec<String> = [
+        "m.safetensors",
+        "--trunk",
+        "base",
+        "--agent-server",
+        "http://127.0.0.1:18432",
+        "--agent-model",
+        "inkling-instruct-helper",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let err = super::parse_args(&blocked_args).unwrap_err();
+    assert_eq!(err, crate::serve::EXPERIMENTAL_BASE_REQUIRED_ERR);
+
+    // With `--experimental-use-inkling-base`, `--trunk base` is accepted.
     let args: Vec<String> = [
         "m.safetensors",
+        "--experimental-use-inkling-base",
         "--trunk",
         "base",
         "--agent-server",
@@ -2077,12 +2097,14 @@ fn studio_cli_parses_trunk_and_agent_server_flags() {
     .collect();
     let parsed = super::parse_args(&args).unwrap();
     assert_eq!(parsed.trunk, "base");
+    assert!(parsed.experimental_base);
     assert_eq!(parsed.agent_server.as_deref(), Some("http://127.0.0.1:18432"));
     assert_eq!(parsed.agent_model, "inkling-instruct-helper");
 
     // Defaults
     let def = super::parse_args(&[]).unwrap();
     assert_eq!(def.trunk, "auto");
+    assert!(!def.experimental_base);
     assert_eq!(def.agent_server, None);
     assert_eq!(def.agent_model, "inkling-2-mini");
 
@@ -2138,7 +2160,8 @@ fn studio_base_trunk_ui_badges_notices_and_agent_server_routing() {
     });
 
     let main_client = Client::from_addr(main_addr);
-    let mut app = App::new(Some(main_client), chars_dir.clone(), ws.clone());
+    let mut app = App::new(Some(main_client), chars_dir.clone(), ws.clone())
+        .with_experimental_base(true);
     main_srv.join().unwrap();
 
     assert_eq!(app.server_trunk, "base");
