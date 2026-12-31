@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -657,6 +658,56 @@ where
     (chosen > start).then_some(chosen)
 }
 
+pub(crate) const MRU_FILENAME: &str = ".inkpot-mru.json";
+
+/// Load persisted `<characters_dir>/.inkpot-mru.json` mapping `character_id -> unix_timestamp_ms`.
+/// Returns an empty map if the file is missing, unreadable, or malformed.
+pub(crate) fn load_mru_map(characters_dir: &Path) -> BTreeMap<String, u64> {
+    let path = characters_dir.join(MRU_FILENAME);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, u64>>(&raw).unwrap_or_default()
+}
+
+/// Best-effort atomic write of `<characters_dir>/.inkpot-mru.json`.
+/// Silently ignores errors (such as missing or read-only directories).
+pub(crate) fn save_mru_map(characters_dir: &Path, map: &BTreeMap<String, u64>) {
+    if !characters_dir.is_dir() {
+        return;
+    }
+    let Ok(mut body) = serde_json::to_string_pretty(map) else {
+        return;
+    };
+    body.push('\n');
+    let tmp = characters_dir.join(format!("{MRU_FILENAME}.tmp"));
+    let dst = characters_dir.join(MRU_FILENAME);
+    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn path_mtime_ms(p: &Path) -> u64 {
+    std::fs::metadata(p)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// Return the newest mtime (unix epoch ms) among `characters_dir/<id>/spec.json`,
+/// `characters_dir/<id>/character.json`, and `characters_dir/<id>` itself (0 if unreadable).
+pub(crate) fn character_disk_mtime_ms(characters_dir: &Path, id: &str) -> u64 {
+    if id.is_empty() {
+        return 0;
+    }
+    let dir = characters_dir.join(id);
+    path_mtime_ms(&dir)
+        .max(path_mtime_ms(&dir.join("spec.json")))
+        .max(path_mtime_ms(&dir.join("character.json")))
+}
+
 /// Deterministic FNV-1a 64-bit fingerprint of a `CharacterSpec` JSON serialization so Inkblot can
 /// detect UI-side spec edits without embedding the live spec into the system prompt.
 pub(crate) fn spec_fingerprint(spec: &CharacterSpec) -> u64 {
@@ -692,6 +743,8 @@ pub struct App {
     pub characters_dir: PathBuf,
     pub base_model_id: String,
     pub models: Vec<ModelInfo>,
+    pub mru_map: BTreeMap<String, u64>,
+    pub last_mru_ms: u64,
     pub active_char_idx: usize,
     pub char_version: u32,
 
@@ -848,6 +901,8 @@ impl App {
         for k in KNOB_KEYS {
             knobs.insert(k.to_string(), 0.0);
         }
+        let mru_map = load_mru_map(&characters_dir);
+        let last_mru_ms = mru_map.values().copied().max().unwrap_or(0);
         let mut app = App {
             should_quit: false,
             flow: TopFlow::Chat,
@@ -868,6 +923,8 @@ impl App {
             characters_dir,
             base_model_id: "inkling-2-mini".into(),
             models: Vec::new(),
+            mru_map,
+            last_mru_ms,
             active_char_idx: 0,
             char_version: 1,
             active_pad: PadTab::Tone,
@@ -946,6 +1003,8 @@ impl App {
         let mut app = App::new(None, PathBuf::from("characters"), ws);
         app.spec = CharacterSpec::demo_orbital_salvage_engineer();
         app.base_model_id = "inkling-2-mini".into();
+        app.mru_map.clear();
+        app.last_mru_ms = 0;
         app.models = vec![
             ModelInfo {
                 id: "inkling-2-mini".into(),
@@ -1165,6 +1224,104 @@ impl App {
         0
     }
 
+    fn now_mru_ms(&mut self) -> u64 {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        let max_map = self.mru_map.values().copied().max().unwrap_or(0);
+        let max_disk = self
+            .models
+            .iter()
+            .filter(|m| !m.is_base)
+            .map(|m| character_disk_mtime_ms(&self.characters_dir, &m.id))
+            .max()
+            .unwrap_or(0);
+        let prev_max = self.last_mru_ms.max(max_map).max(max_disk);
+        let ts = now_ms.max(prev_max.saturating_add(1));
+        self.last_mru_ms = ts;
+        ts
+    }
+
+    /// Sort `self.models` so `is_base` models stay at index 0 and non-base characters are ordered
+    /// by Most Recently Used / Modified descending (with `id` ascending as tie-breaker).
+    /// Preserves both `active_char_idx` and `ab_char_a_idx` by character ID across the re-sort.
+    pub fn sort_models_mru(&mut self) {
+        if self.models.len() <= 1 {
+            return;
+        }
+        let active_id = self.models.get(self.active_char_idx).map(|m| m.id.clone());
+        let ab_a_id = self.models.get(self.ab_char_a_idx).map(|m| m.id.clone());
+
+        let mut base_models: Vec<ModelInfo> = Vec::new();
+        let mut char_models: Vec<ModelInfo> = Vec::new();
+        for m in self.models.drain(..) {
+            if m.is_base {
+                base_models.push(m);
+            } else {
+                char_models.push(m);
+            }
+        }
+
+        let mut scored: Vec<(u64, ModelInfo)> = char_models
+            .into_iter()
+            .map(|m| {
+                let mru = self.mru_map.get(&m.id).copied().unwrap_or(0);
+                let disk = character_disk_mtime_ms(&self.characters_dir, &m.id);
+                (mru.max(disk), m)
+            })
+            .collect();
+        scored.sort_by(|(sa, a), (sb, b)| sb.cmp(sa).then_with(|| a.id.cmp(&b.id)));
+
+        self.models = base_models;
+        self.models.extend(scored.into_iter().map(|(_, m)| m));
+
+        if let Some(id) = active_id {
+            if let Some(pos) = self.models.iter().position(|m| m.id == id) {
+                self.active_char_idx = pos;
+            }
+        }
+        if let Some(id) = ab_a_id {
+            if let Some(pos) = self.models.iter().position(|m| m.id == id) {
+                self.ab_char_a_idx = pos;
+            }
+        }
+        self.clamp_ab_char_a();
+    }
+
+    /// Record a monotonic MRU timestamp for `id` and persist `.inkpot-mru.json` without re-sorting
+    /// `self.models`. Returns `true` if `id` was a non-base character and was recorded.
+    fn touch_character_mru_only(&mut self, id: &str) -> bool {
+        let id = id.trim();
+        if id.is_empty()
+            || id == self.base_model_id
+            || id == "base"
+            || id == "__base__"
+            || self.models.iter().any(|m| m.id == id && m.is_base)
+        {
+            return false;
+        }
+        let ts = self.now_mru_ms();
+        self.mru_map.insert(id.to_string(), ts);
+        save_mru_map(&self.characters_dir, &self.mru_map);
+        true
+    }
+
+    /// Record a monotonic MRU timestamp for `id`, persist `.inkpot-mru.json`, and re-sort
+    /// `self.models` so `id` moves to the top non-base slot without jumping active/A/B indices.
+    pub fn touch_character_mru(&mut self, id: &str) {
+        if self.touch_character_mru_only(id) {
+            self.sort_models_mru();
+        }
+    }
+
+    fn mark_spec_dirty(&mut self) {
+        self.dirty = true;
+        if let Some(id) = self.loaded_char_id.clone() {
+            self.touch_character_mru(&id);
+        }
+    }
+
     pub fn refresh_from_server_and_disk(&mut self) {
         if let Some(c) = &self.client {
             if let Ok(h) = c.health() {
@@ -1183,11 +1340,30 @@ impl App {
             }
             if let Ok(ms) = c.list_models() {
                 if !ms.is_empty() {
+                    let prev_had_non_base = self.models.iter().any(|m| !m.is_base);
+                    let prev_active_id = if prev_had_non_base {
+                        self.models.get(self.active_char_idx).map(|m| m.id.clone())
+                    } else {
+                        None
+                    };
+                    let prev_ab_a_id = self.models.get(self.ab_char_a_idx).map(|m| m.id.clone());
                     self.models = ms;
-                    if self.models.len() > 1 && self.active_char_idx == 0 {
+                    self.sort_models_mru();
+                    if let Some(id) = prev_active_id {
+                        if let Some(pos) = self.models.iter().position(|m| m.id == id) {
+                            self.active_char_idx = pos;
+                        } else {
+                            self.active_char_idx = Self::pick_default_char_idx(&self.models);
+                        }
+                    } else if self.models.len() > 1 && self.active_char_idx == 0 {
                         self.active_char_idx = Self::pick_default_char_idx(&self.models);
                     } else if self.active_char_idx >= self.models.len() {
                         self.active_char_idx = Self::pick_default_char_idx(&self.models);
+                    }
+                    if let Some(id) = prev_ab_a_id {
+                        if let Some(pos) = self.models.iter().position(|m| m.id == id) {
+                            self.ab_char_a_idx = pos;
+                        }
                     }
                     self.clamp_ab_char_a();
                     self.sync_active_character();
@@ -1206,7 +1382,13 @@ impl App {
                 let mut dirs: Vec<PathBuf> = rd
                     .flatten()
                     .map(|e| e.path())
-                    .filter(|p| p.is_dir())
+                    .filter(|p| {
+                        p.is_dir()
+                            && !p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with('.'))
+                    })
                     .collect();
                 dirs.sort();
                 for d in dirs {
@@ -1226,9 +1408,12 @@ impl App {
                     }
                 }
             }
+            self.sort_models_mru();
             if self.models.len() > 1 {
                 self.active_char_idx = Self::pick_default_char_idx(&self.models);
             }
+        } else {
+            self.sort_models_mru();
         }
         self.clamp_ab_char_a();
         self.sync_active_character();
@@ -1564,6 +1749,7 @@ impl App {
             let target_id = self.models[idx].id.clone();
             self.switch_character_thread(&target_id);
             self.active_char_idx = idx;
+            self.touch_character_mru(&target_id);
             self.sync_active_character();
             self.status_msg = Some(format!("Switched character → {}", self.active_character_id()));
         }
@@ -1985,7 +2171,14 @@ impl App {
         let n = self.models.len() as isize;
         let next = (self.active_char_idx as isize + delta).rem_euclid(n) as usize;
         if next != self.active_char_idx {
-            self.select_character_idx(next);
+            let target_id = self.models[next].id.clone();
+            self.switch_character_thread(&target_id);
+            self.active_char_idx = next;
+            // Record MRU without re-sorting mid-cycle so repeated Ctrl+N / Ctrl+P traverses the
+            // full roster cleanly instead of ping-ponging between indices 1 and 2.
+            self.touch_character_mru_only(&target_id);
+            self.sync_active_character();
+            self.status_msg = Some(format!("Switched character → {}", self.active_character_id()));
         }
     }
 
@@ -2202,6 +2395,8 @@ impl App {
         if self.is_streaming() {
             self.cancel_streaming();
         }
+        let active_id = self.active_character_id().to_string();
+        self.touch_character_mru(&active_id);
         self.tool_rounds_used = 0;
         let prompt = trimmed.to_string();
         self.turns.push(ChatTurn {
@@ -2273,6 +2468,8 @@ impl App {
             self.status_msg = Some("Nothing to retake yet".into());
             return;
         };
+        let active_id = self.active_character_id().to_string();
+        self.touch_character_mru(&active_id);
         self.tool_rounds_used = 0;
         self.status_msg = Some("Retaking with live pad offsets...".into());
         self.launch_generation(prompt);
@@ -2571,7 +2768,7 @@ impl App {
             user,
             reply,
         });
-        self.dirty = true;
+        self.mark_spec_dirty();
         self.status_msg = Some(if is_gold {
             "Pinned [+ GOLD] anchor → Character (unsynthesized changes ●)".into()
         } else {
@@ -2644,6 +2841,7 @@ impl App {
         };
         if let Some(pos) = self.models.iter().position(|m| m.id == target_id) {
             self.active_char_idx = pos;
+            self.touch_character_mru(&target_id);
         }
         self.switch_character_thread(&target_id);
         self.just_synthesized_id = None;
@@ -2771,7 +2969,7 @@ impl App {
         } else {
             self.spec.uce_pins.push(pin.to_string());
         }
-        self.dirty = true;
+        self.mark_spec_dirty();
     }
 
     pub fn left_items(&self) -> Vec<LeftItem> {
@@ -2839,7 +3037,7 @@ impl App {
                 } else {
                     "base".into()
                 };
-                self.dirty = true;
+                self.mark_spec_dirty();
             }
             LeftItem::Dial(_) => {}
             LeftItem::ToggleAgentPolicy => {
@@ -2862,7 +3060,7 @@ impl App {
                 } else {
                     "strict".into()
                 };
-                self.dirty = true;
+                self.mark_spec_dirty();
             }
             LeftItem::Notes => self.open_edit_modal(
                 "Edit World Notes",
@@ -2947,7 +3145,7 @@ impl App {
             }
             RightItem::CustomEnabled => {
                 self.spec.custom_pad.enabled = !self.spec.custom_pad.enabled;
-                self.dirty = true;
+                self.mark_spec_dirty();
             }
             RightItem::CustomXLabel => {
                 self.open_edit_modal(
@@ -2969,7 +3167,7 @@ impl App {
     pub fn delete_anchor(&mut self, idx: usize) {
         if idx < self.spec.samples.len() {
             self.spec.samples.remove(idx);
-            self.dirty = true;
+            self.mark_spec_dirty();
             self.clamp_char_cursors();
         }
     }
@@ -2994,25 +3192,17 @@ impl App {
                     match res {
                         Ok((outcome, models)) => {
                             self.dirty = false;
-                            self.loaded_char_id = Some(self.spec.id.clone());
+                            let target_id = self.spec.id.clone();
+                            self.loaded_char_id = Some(target_id.clone());
                             self.char_version += 1;
-                            if !models.is_empty() {
-                                let target_id = self.spec.id.clone();
+                            let prev_ab_a_id =
+                                self.models.get(self.ab_char_a_idx).map(|m| m.id.clone());
+                            let server_reloaded = !models.is_empty();
+                            if server_reloaded {
                                 self.models = models;
-                                self.health_characters = self
-                                    .models
-                                    .iter()
-                                    .filter(|m| !m.is_base)
-                                    .map(|m| m.id.clone())
-                                    .collect();
-                                if let Some(pos) =
-                                    self.models.iter().position(|m| m.id == target_id)
-                                {
-                                    self.active_char_idx = pos;
-                                }
-                            } else if !self.models.iter().any(|m| m.id == self.spec.id) {
+                            } else if !self.models.iter().any(|m| m.id == target_id) {
                                 self.models.push(ModelInfo {
-                                    id: self.spec.id.clone(),
+                                    id: target_id.clone(),
                                     name: self.spec.name.clone(),
                                     description: self.spec.description.clone(),
                                     default_knobs: self.spec.pad_defaults.clone(),
@@ -3024,7 +3214,34 @@ impl App {
                                     param_bytes: 0,
                                     is_base: false,
                                 });
-                                self.active_char_idx = self.models.len() - 1;
+                            } else if let Some(m) = self
+                                .models
+                                .iter_mut()
+                                .find(|m| m.id == target_id && !m.is_base)
+                            {
+                                if !self.spec.name.trim().is_empty() {
+                                    m.name = self.spec.name.clone();
+                                }
+                                m.description = self.spec.description.clone();
+                                m.default_knobs = self.spec.pad_defaults.clone();
+                            }
+                            if let Some(ab_id) = prev_ab_a_id {
+                                if let Some(pos) = self.models.iter().position(|m| m.id == ab_id) {
+                                    self.ab_char_a_idx = pos;
+                                }
+                            }
+                            if let Some(pos) = self.models.iter().position(|m| m.id == target_id) {
+                                self.active_char_idx = pos;
+                            }
+                            self.touch_character_mru(&target_id);
+                            self.sort_models_mru();
+                            if server_reloaded {
+                                self.health_characters = self
+                                    .models
+                                    .iter()
+                                    .filter(|m| !m.is_base)
+                                    .map(|m| m.id.clone())
+                                    .collect();
                             }
                             if let Some(m) = self.active_model() {
                                 self.telemetry.cartridge_mb =
@@ -3100,7 +3317,10 @@ impl App {
                             .loaded_char_id
                             .clone()
                             .unwrap_or_else(|| self.active_character_id().to_string());
+                        let prev_ab_a_id =
+                            self.models.get(self.ab_char_a_idx).map(|m| m.id.clone());
                         self.models = models;
+                        self.sort_models_mru();
                         self.health_characters = self
                             .models
                             .iter()
@@ -3111,6 +3331,11 @@ impl App {
                             self.active_char_idx = pos;
                         } else {
                             self.active_char_idx = Self::pick_default_char_idx(&self.models);
+                        }
+                        if let Some(ab_id) = prev_ab_a_id {
+                            if let Some(pos) = self.models.iter().position(|m| m.id == ab_id) {
+                                self.ab_char_a_idx = pos;
+                            }
                         }
                         self.clamp_ab_char_a();
                     }
@@ -3322,7 +3547,6 @@ impl App {
                                         &tc.arguments,
                                     );
                                     if outcome.mutated_spec {
-                                        self.dirty = true;
                                         self.just_synthesized_id = None;
                                         let reset_identity = tc.name == "set_identity"
                                             && !outcome.is_error
@@ -3340,6 +3564,7 @@ impl App {
                                             self.loaded_char_id = None;
                                             self.agent_history_char_id = self.spec.id.clone();
                                         }
+                                        self.mark_spec_dirty();
                                         self.agent_last_spec_id = self.spec.id.clone();
                                         self.agent_last_spec_hash = spec_fingerprint(&self.spec);
                                         self.clamp_char_cursors();
@@ -4051,7 +4276,7 @@ impl App {
                         Some(LeftItem::Dial(key)) => {
                             let v = self.spec.dial(key) - step;
                             self.spec.set_dial(key, v);
-                            self.dirty = true;
+                            self.mark_spec_dirty();
                         }
                         Some(LeftItem::Trunk) => self.activate_left_item(LeftItem::Trunk),
                         Some(LeftItem::FourthWall) => self.activate_left_item(LeftItem::FourthWall),
@@ -4061,7 +4286,7 @@ impl App {
                         Some(LeftItem::Dial(key)) => {
                             let v = self.spec.dial(key) + step;
                             self.spec.set_dial(key, v);
-                            self.dirty = true;
+                            self.mark_spec_dirty();
                         }
                         Some(LeftItem::Trunk) => self.activate_left_item(LeftItem::Trunk),
                         Some(LeftItem::FourthWall) => self.activate_left_item(LeftItem::FourthWall),
@@ -4070,7 +4295,7 @@ impl App {
                     KeyCode::Char('0') => {
                         if let Some(LeftItem::Dial(key)) = items.get(self.left_cursor) {
                             self.spec.set_dial(key, 0.0);
-                            self.dirty = true;
+                            self.mark_spec_dirty();
                         }
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
@@ -4114,7 +4339,7 @@ impl App {
                                 } else {
                                     "gold".into()
                                 };
-                                self.dirty = true;
+                                self.mark_spec_dirty();
                             }
                         }
                         Some(RightItem::CustomEnabled) => {
@@ -4485,7 +4710,15 @@ impl App {
             self.agent_last_spec_id = idc.new_id.clone();
         }
 
-        // Refresh models & health_characters list locally.
+        // Refresh models & health_characters list locally, removing old_id from MRU and bumping new_id.
+        let prev_ab_a_id = self.models.get(self.ab_char_a_idx).map(|m| {
+            if m.id == idc.old_id {
+                idc.new_id.clone()
+            } else {
+                m.id.clone()
+            }
+        });
+        self.mru_map.remove(&idc.old_id);
         self.models.retain(|m| m.id != idc.new_id || m.is_base);
         if let Some(m) = self.models.iter_mut().find(|m| m.id == idc.old_id && !m.is_base) {
             m.id = idc.new_id.clone();
@@ -4511,6 +4744,12 @@ impl App {
         if let Some(pos) = self.models.iter().position(|m| m.id == idc.new_id) {
             self.active_char_idx = pos;
         }
+        if let Some(ab_id) = prev_ab_a_id {
+            if let Some(pos) = self.models.iter().position(|m| m.id == ab_id) {
+                self.ab_char_a_idx = pos;
+            }
+        }
+        self.touch_character_mru(&idc.new_id);
         self.health_characters = self
             .models
             .iter()
@@ -4622,6 +4861,7 @@ impl App {
         }
 
         let prev_active_id = self.active_character_id().to_string();
+        let prev_ab_a_id = self.models.get(self.ab_char_a_idx).map(|m| m.id.clone());
         let was_active = prev_active_id == id
             || self.spec.id == id
             || self.loaded_char_id.as_deref() == Some(id);
@@ -4631,10 +4871,13 @@ impl App {
             self.cancel_agent_streaming();
         }
 
+        self.mru_map.remove(id);
+        save_mru_map(&self.characters_dir, &self.mru_map);
         self.char_threads.remove(id);
         self.active_thread_idx.remove(id);
         self.agent_histories.remove(id);
         self.models.retain(|m| m.id != id || m.is_base);
+        self.sort_models_mru();
         self.health_characters.retain(|c| c != id);
         if self.ab_snap_a.as_ref().is_some_and(|s| s.char_id == id) {
             self.ab_snap_a = None;
@@ -4690,6 +4933,13 @@ impl App {
             let target_id = self.active_character_id().to_string();
             self.switch_character_thread(&target_id);
             self.sync_active_character();
+        }
+        if let Some(ab_id) = prev_ab_a_id {
+            if let Some(pos) = self.models.iter().position(|m| m.id == ab_id) {
+                self.ab_char_a_idx = pos;
+            } else {
+                self.ab_char_a_idx = 0;
+            }
         }
         self.clamp_ab_char_a();
 
@@ -4761,7 +5011,7 @@ impl App {
                         user: String::new(),
                         reply: val,
                     });
-                    self.dirty = true;
+                    self.mark_spec_dirty();
                 }
                 Ok(())
             }
@@ -4770,7 +5020,7 @@ impl App {
                     EditTarget::Name => {
                         if !val.is_empty() {
                             self.spec.name = val;
-                            self.dirty = true;
+                            self.mark_spec_dirty();
                         }
                     }
                     EditTarget::Id => {
@@ -4790,24 +5040,24 @@ impl App {
                                 }
                             }
                             self.spec.id = new_id;
-                            self.dirty = true;
+                            self.mark_spec_dirty();
                         }
                     }
                     EditTarget::Description => {
                         self.spec.description = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::Era => {
                         self.spec.world.era = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::Role => {
                         self.spec.world.role = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::Notes => {
                         self.spec.world.notes = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::UceTags => {
                         self.spec.uce_tags = val
@@ -4816,45 +5066,45 @@ impl App {
                             .filter(|s| !s.is_empty())
                             .map(String::from)
                             .collect();
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::CustomXLabel => {
                         self.spec.custom_pad.x_label = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::CustomYLabel => {
                         self.spec.custom_pad.y_label = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::SampleReply(idx) => {
                         if let Some(s) = self.spec.samples.get_mut(idx) {
                             s.reply = val;
-                            self.dirty = true;
+                            self.mark_spec_dirty();
                         }
                     }
                     EditTarget::V2Personality => {
                         self.spec.v2_extra.personality = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::V2Scenario => {
                         self.spec.v2_extra.scenario = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::V2CreatorNotes => {
                         self.spec.v2_extra.creator_notes = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::V2PostHistory => {
                         self.spec.v2_extra.post_history_instructions = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::V2Creator => {
                         self.spec.v2_extra.creator = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                     EditTarget::V2Version => {
                         self.spec.v2_extra.character_version = val;
-                        self.dirty = true;
+                        self.mark_spec_dirty();
                     }
                 }
                 Ok(())
@@ -5430,7 +5680,7 @@ impl App {
         let norm = (cx as f32) / ((rect.width - 1) as f32);
         let val = -2.0 + 4.0 * norm;
         self.spec.set_dial(key, val);
-        self.dirty = true;
+        self.mark_spec_dirty();
     }
 }
 
