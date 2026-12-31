@@ -47,33 +47,49 @@ All memory figures use binary units (`MiB`/`GiB`). Metal throughput and memory w
 
 ## Getting Started
 
-*Fastest path on Apple Silicon: build, download `Inkling-2-Mini` (Instruct), synthesize the four starters, and launch `inkpot studio`. `.inkpack` and `uce-gemma` are optional.*
+*Fastest path from clone to Studio (3 commands): build, run `inkpot init`, and launch `inkpot studio`.*
 
-### 1. Prerequisites & Model Downloads
-- **Rust ≥ 1.85** (edition 2024)
+### 1. Quickstart (`inkpot init` → `inkpot studio`)
+```bash
+git clone https://github.com/ninachaubal/inkpot.git && cd inkpot && cargo build --release
+./target/release/inkpot init
+./target/release/inkpot studio
+```
+
+`inkpot init` is idempotent and safe to re-run at any time:
+- Downloads (with `curl` HTTP Range resume) `thinkingmachines/Inkling-2-Mini` (`~20.2 GB`, Apache-2.0) and `klpeng/uce-gemma` (`~0.80 GB`; concept heads & dictionary Apache-2.0, bundled `gemma_embedder` is `google/embeddinggemma` governed by the Gemma Terms of Use) into `~/.inkpot/` — or prompts you to paste existing local paths.
+- Copies `artifacts/inkpot-basis-v1.safetensors` to `~/.inkpot/`, creates lossless `.inkpack` weights on macOS (skipped automatically on Linux or with `--no-pack`), synthesizes the four starter characters into `~/.inkpot/characters` without overwriting existing edits (`--no-starters` to skip), and writes `~/.inkpot/config.json`.
+- After `inkpot init`, bare `inkpot studio` (and `inkpot serve` on macOS, or `inkpot serve --backend ref` on Linux) auto-discover your configured model, `uce-gemma`, and characters directory with zero positional arguments.
+
+Already have local checkpoints? Point `inkpot init` at them directly (zero downloads):
+```bash
+./target/release/inkpot init \
+  --model ~/models/Inkling-2-Mini \
+  --uce-dir ~/.inkpot/uce-gemma
+```
+Use `--yes` (`-y`) for non-interactive mode (also auto-enabled when stdin is not a TTY) and `--characters <dir>` to pick a custom characters directory.
+
+### 2. Prerequisites
+- **Rust ≥ 1.85** (edition 2024) and **`curl`** (pre-installed on macOS and Linux).
 - **macOS (Apple Silicon Metal):** Xcode Command Line Tools (`xcode-select --install`) for runtime Metal shader compilation. Full interactive engine: `.inkpack` lossless compression, multi-slot KV cache reuse (`--slots`), concurrent interleaving, same-variant `B`-row batching, `~29 tok/s` short-context decode (`~17.3 GiB` working set; `32 GiB` tested, smaller Macs untested).
 - **Linux x86-64 (`--backend ref`):** exact `f32` CPU engine for evaluation, synthesis, and testing. Every request runs cold and sequentially (no KV reuse; `.inkpack`, `--slots`, `--batch`, and `--kv half` are Metal-only and rejected by `--backend ref`). Expect `~30–55 tok/s` prefill and `~7–14 tok/s` decode on a 16–32-thread AVX-512 CPU, and `≥ 20 GiB` RAM (`~18.6 GiB` resident/mapped). Note that `.cargo/config.toml` sets `target-cpu=native` (enabling AVX-512 when supported by the build host; resulting binaries are not portable across CPUs).
-- **Disk:** `~20 GB` free for the checkpoint.
+- **Disk:** `~21 GB` free for `Inkling-2-Mini` + `uce-gemma` (plus `~2.1 GiB` for `.inkpack` on macOS).
 
-Download `Inkling-2-Mini` (Apache-2.0) and, optionally, `klpeng/uce-gemma` for sample-driven voice projection and Custom Pad axes:
+### 3. Manual Setup Alternative (`huggingface-cli`, `pack`, `synth`)
+If you prefer to download and wire each piece manually instead of running `inkpot init`:
 ```bash
 huggingface-cli download thinkingmachines/Inkling-2-Mini --local-dir ~/models/Inkling-2-Mini  # ~19.5 GB (Instruct)
 huggingface-cli download klpeng/uce-gemma                --local-dir ~/.inkpot/uce-gemma      # optional, synthesis only
 ```
-Expected `uce-gemma` layout under `~/.inkpot/uce-gemma/`: `config.json`, `encoder.safetensors`, `labels.csv`, and `gemma_embedder/{config.json,model.safetensors,tokenizer.json}`. *(Note: `uce-gemma`'s concept heads and dictionary are Apache-2.0, while its bundled `gemma_embedder` is `google/embeddinggemma`, governed by the Gemma Terms of Use.)*
+Expected `uce-gemma` layout under `~/.inkpot/uce-gemma/`: `config.json`, `encoder.safetensors`, `labels.csv`, and `gemma_embedder/{config.json,model.safetensors,tokenizer.json}`.
 
-### 2. Build
-```bash
-git clone https://github.com/ninachaubal/inkpot.git && cd inkpot && cargo build --release
-```
-
-### 3. (macOS optional) Lossless `.inkpack` Compression
+**(macOS optional) Lossless `.inkpack` Compression:**
 ```bash
 ./target/release/inkpot pack ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors
 ```
 Writes a bit-exact `.inkpack` companion (`11.25 bits/weight` on BF16 matrices, `~2.11 GiB`) beside the checkpoint (ignored on Linux). On macOS, `inkpot serve` and `inkpot studio` detect a sibling `.inkpack` automatically, cutting wired text-only weights from `17.59 GiB` to `16.70 GiB` and raising short-prompt decode from `~25 tok/s` to `~29 tok/s`. If an auto-detected sibling pack fails integrity checks, the server skips it with a warning and reports `"pack_rejected"` in `GET /health`. (`inkpot run` requires `--pack <file>` explicitly.)
 
-### 4. Synthesize the Starter Characters
+**Synthesize the Starter Characters:**
 Four genre starters live in [`examples/characters/`](examples/characters/):
 - [`orbital_salvage_engineer`](examples/characters/orbital_salvage_engineer/spec.json) — **Vex Calder** *(Sci-Fi)*: dry orbital salvage & tether engineer on an L4 ring station (`By-the-Book ↔ Improvised` × `Deadpan ↔ Feral`)
 - [`wandering_bard`](examples/characters/wandering_bard/spec.json) — **Sylvienne** *(Fantasy)*: wandering elven bard carrying a battered lute and story-fragments across borders (`Weary ↔ Reckless` × `Plain ↔ Metaphor-Heavy`)
@@ -90,7 +106,7 @@ for ch in orbital_salvage_engineer wandering_bard wry_systems_peer noir_detectiv
     --out "$HOME/.inkpot/characters/$ch"
 done
 ```
-Copying `inkpot-basis-v1.safetensors` to `~/.inkpot/` lets `inkpot synth` and Studio's `^S` synthesis find the basis bank from any working directory (`INKPOT_BASIS` / `./artifacts/inkpot-basis-v1.safetensors` / `~/.inkpot/`). `INKPOT_UCE_DIR` overrides `~/.inkpot/uce-gemma/`.
+Copying `inkpot-basis-v1.safetensors` to `~/.inkpot/` lets `inkpot synth` and Studio's `^S` synthesis find the basis bank from any working directory (`INKPOT_BASIS` / `./artifacts/inkpot-basis-v1.safetensors` / `~/.inkpot/`). `INKPOT_UCE_DIR` overrides `~/.inkpot/config.json`'s `uce_dir` and `~/.inkpot/uce-gemma/`.
 
 **Custom Pad axes:** enable the 4th **Custom** pad in Studio and either type freeform pole labels directly (e.g. `"Apothecary ↔ Courtier"`, `"Calm <-> Storm"`, `"Terse vs Lush"`, `"Harbor / Open Sea"`, `"Sober — Dramatic"`) — which automatically compile into contrastive rank-2 orthogonal `custom_x` / `custom_y` steering directions via `uce-gemma` — or let **Inkblot (`^W`)** populate rich contrastive `x_positives` / `x_negatives` examples via `set_custom_pad`.
 
@@ -101,14 +117,16 @@ You can also import any SillyTavern Character Card V2 (`.png` or `.json`):
 ./target/release/inkpot synth --import-card-v2 character.png --out ~/.inkpot/characters/my_char
 ```
 
-### 5. Launch `inkpot studio`
-Launch directly with an in-process embedded server (uses Metal `--slots 3 --batch 2 --default-effort low` with RAM-aware `--max-ctx` — e.g. `65536` on 32 GiB Macs — on macOS, or `--backend ref --max-ctx 8192` on Linux; `--characters` defaults to `./characters` if omitted):
+### 4. Launch `inkpot studio`
+After `inkpot init`, launch directly with zero arguments (uses Metal `--slots 3 --batch 2 --default-effort low` with RAM-aware `--max-ctx` — e.g. `65536` on 32 GiB Macs — on macOS, or `--backend ref --max-ctx 8192` on Linux):
+```bash
+./target/release/inkpot studio
+```
+Or pass explicit paths / attach to a running `inkpot serve` instance:
 ```bash
 ./target/release/inkpot studio ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors \
   --characters ~/.inkpot/characters --workspace .
-```
-Or attach to a running `inkpot serve` instance:
-```bash
+
 ./target/release/inkpot studio --server http://127.0.0.1:18431 \
   --characters ~/.inkpot/characters --workspace .
 ```
@@ -127,19 +145,24 @@ Or attach to a running `inkpot serve` instance:
 - **Chat tab:** click/drag the 2D XY pad (`Shift+Tab` to focus pads, arrow keys to nudge, `Alt+1..4` to switch pads, `Alt+0` to reset), click `[lush] / [crisp] / [terse]` Economy pills, `^A` toggles A/B Audition Split, `^L` opens workspace & sandbox tools.
 - **Character tab:** click/drag resting sliders, `^S` (or `s`) synthesizes & hot-reloads via `POST /v1/characters/reload`, `^W` toggles **Inkblot**, `F2` jumps straight to Chat with the synthesized character, `Alt+I` or `i` imports a V2 card.
 
-### 6. Serve API (`inkpot serve`) & Export (`inkpot export`)
+### 5. Serve API (`inkpot serve`) & Export (`inkpot export`)
 
 **macOS (Metal):**
 ```bash
-# --default-effort low keeps interactive chat responsive; serve defaults to max for evals
-# --max-ctx auto-scales with physical RAM on Metal (65536 on 32 GiB Macs)
-# Bundled mtp.safetensors speculative decoding auto-enables on Instruct (--no-spec / --spec off to disable, --mtp <path> to override)
+# After `inkpot init`, `<model.safetensors>` and `--characters` are optional:
+./target/release/inkpot serve --port 18431 --slots 3 --batch 2 --default-effort low
+
+# Or pass explicit paths (--max-ctx auto-scales with RAM; bundled mtp.safetensors auto-enables on Instruct):
 ./target/release/inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors \
   --characters ~/.inkpot/characters --port 18431 --slots 3 --batch 2 --default-effort low
 ```
 
 **Linux (CPU reference):**
 ```bash
+# After `inkpot init`, `<model.safetensors>` and `--characters` are optional:
+./target/release/inkpot serve --backend ref --port 18431 --threads $(nproc) --chunk 256
+
+# Or pass explicit paths:
 ./target/release/inkpot serve ~/models/Inkling-2-Mini/model-00001-of-00001.safetensors \
   --backend ref --characters ~/.inkpot/characters --port 18431 --threads $(nproc) --chunk 256
 ```
