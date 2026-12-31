@@ -1012,3 +1012,772 @@ fn maybe_pack_weights(_model_path: &Path, no_pack: bool) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const SUBPROC_ENV: &str = "INKPOT_INIT_TEST_SUBPROC";
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "inkpot-init-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_valid_model_dir(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("model-00001-of-00001.safetensors"), b"fake-model-weights").unwrap();
+        std::fs::write(dir.join("config.json"), b"{\"model_type\":\"inkling2\"}").unwrap();
+        std::fs::write(dir.join("tokenizer.json"), b"{\"version\":\"1.0\"}").unwrap();
+        std::fs::write(dir.join("chat_template.jinja"), b"{{ messages }}").unwrap();
+    }
+
+    fn seed_valid_uce_dir(dir: &Path) {
+        std::fs::create_dir_all(dir.join("gemma_embedder")).unwrap();
+        std::fs::write(dir.join("config.json"), b"{\"num_features\":62311}").unwrap();
+        std::fs::write(dir.join("encoder.safetensors"), b"fake-encoder").unwrap();
+        std::fs::write(dir.join("labels.csv"), b"concept_id,label\n58347,Test concept\n").unwrap();
+        std::fs::write(dir.join("gemma_embedder/config.json"), b"{\"hidden_size\":768}").unwrap();
+        std::fs::write(dir.join("gemma_embedder/model.safetensors"), b"fake-embedder").unwrap();
+        std::fs::write(dir.join("gemma_embedder/tokenizer.json"), b"{\"model\":{}}").unwrap();
+    }
+
+    fn run_subproc_test(test_name: &str, envs: &[(&str, &str)], remove_envs: &[&str]) -> std::process::Output {
+        let exe = std::env::current_exe().expect("current test binary");
+        let mut cmd = Command::new(exe);
+        cmd.args(["--exact", test_name, "--nocapture"]);
+        cmd.env(SUBPROC_ENV, "1");
+        for k in remove_envs {
+            cmd.env_remove(k);
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn test subprocess")
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedReq {
+        path: String,
+        range: Option<String>,
+        auth: Option<String>,
+    }
+
+    struct MockHfServer {
+        addr: std::net::SocketAddr,
+        requests: Arc<Mutex<Vec<RecordedReq>>>,
+        shutdown: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockHfServer {
+        fn start(
+            trees: BTreeMap<String, String>,
+            files: BTreeMap<String, Vec<u8>>,
+        ) -> MockHfServer {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let reqs_c = Arc::clone(&requests);
+            let sd_c = Arc::clone(&shutdown);
+            let handle = std::thread::spawn(move || {
+                while !sd_c.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if sd_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp) else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let header_str = String::from_utf8_lossy(&buf);
+                    let mut lines = header_str.split("\r\n");
+                    let first = lines.next().unwrap_or("");
+                    let raw_path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let path_only = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+
+                    let mut range = None;
+                    let mut auth = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("range") {
+                                range = Some(v.trim().to_string());
+                            } else if k.eq_ignore_ascii_case("authorization") {
+                                auth = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+                    reqs_c.lock().unwrap().push(RecordedReq {
+                        path: path_only.clone(),
+                        range: range.clone(),
+                        auth,
+                    });
+
+                    if let Some(tree_json) = trees.get(&path_only) {
+                        let body = tree_json.as_bytes();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(body);
+                    } else if let Some(body) = files.get(&path_only) {
+                        if let Some(ref r) = range {
+                            let start: usize = r
+                                .strip_prefix("bytes=")
+                                .and_then(|s| s.split('-').next())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            if start < body.len() {
+                                let slice = &body[start..];
+                                let end = body.len() - 1;
+                                let resp = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len(),
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.write_all(slice);
+                            } else {
+                                let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(body);
+                        }
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    let _ = stream.flush();
+                }
+            });
+
+            MockHfServer {
+                addr,
+                requests,
+                shutdown,
+                handle: Some(handle),
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn stop(mut self) -> Vec<RecordedReq> {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn init_config_roundtrip_and_auto_discovery() {
+        let test_path = "init::tests::init_config_roundtrip_and_auto_discovery";
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let tmp = unique_tmp_dir("cfg-roundtrip");
+            let home = tmp.join("inkpot_home");
+            let env_uce = tmp.join("env_uce");
+            seed_valid_uce_dir(&env_uce);
+
+            // Phase 1: without INKPOT_UCE_DIR -> config beats default.
+            let out1 = run_subproc_test(
+                test_path,
+                &[
+                    ("INKPOT_HOME", home.to_str().unwrap()),
+                    ("INKPOT_TEST_PHASE", "1"),
+                    ("INKPOT_TEST_ROOT", tmp.to_str().unwrap()),
+                ],
+                &["INKPOT_UCE_DIR"],
+            );
+            assert!(
+                out1.status.success(),
+                "phase 1 failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out1.stdout),
+                String::from_utf8_lossy(&out1.stderr)
+            );
+
+            // Phase 2: with INKPOT_UCE_DIR set -> env override beats config & default.
+            let out2 = run_subproc_test(
+                test_path,
+                &[
+                    ("INKPOT_HOME", home.to_str().unwrap()),
+                    ("INKPOT_UCE_DIR", env_uce.to_str().unwrap()),
+                    ("INKPOT_TEST_PHASE", "2"),
+                    ("INKPOT_TEST_ROOT", tmp.to_str().unwrap()),
+                ],
+                &[],
+            );
+            assert!(
+                out2.status.success(),
+                "phase 2 failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out2.stdout),
+                String::from_utf8_lossy(&out2.stderr)
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let phase = std::env::var("INKPOT_TEST_PHASE").unwrap();
+        let root = PathBuf::from(std::env::var("INKPOT_TEST_ROOT").unwrap());
+        let home = inkpot_home().expect("INKPOT_HOME must resolve");
+        assert_eq!(home, root.join("inkpot_home"));
+
+        if phase == "1" {
+            // Empty home -> nothing resolves yet.
+            assert_eq!(load_config(), InitConfig::default());
+            assert_eq!(resolve_default_model(), None);
+            assert_eq!(resolve_default_uce_dir(), None);
+            assert_eq!(resolve_default_characters_dir(), None);
+
+            // Seed default fallback locations under $INKPOT_HOME.
+            let def_model_dir = home.join("models/Inkling-2-Mini");
+            let def_uce_dir = home.join("uce-gemma");
+            let def_chars_dir = home.join("characters");
+            seed_valid_model_dir(&def_model_dir);
+            seed_valid_uce_dir(&def_uce_dir);
+            std::fs::create_dir_all(&def_chars_dir).unwrap();
+
+            assert_eq!(
+                resolve_default_model(),
+                Some(def_model_dir.join(MODEL_WEIGHT_FILENAME))
+            );
+            assert_eq!(resolve_default_uce_dir(), Some(def_uce_dir.clone()));
+            assert_eq!(
+                crate::synth::uce::resolve_labels_csv(),
+                Some(def_uce_dir.join("labels.csv"))
+            );
+            assert_eq!(resolve_default_characters_dir(), Some(def_chars_dir));
+
+            // Now save explicit custom paths into config.json -> config beats default.
+            let custom_model_dir = root.join("custom_model");
+            let custom_uce_dir = root.join("custom_uce");
+            let custom_chars_dir = root.join("custom_chars");
+            seed_valid_model_dir(&custom_model_dir);
+            seed_valid_uce_dir(&custom_uce_dir);
+            std::fs::create_dir_all(&custom_chars_dir).unwrap();
+
+            let cfg = InitConfig {
+                model: Some(custom_model_dir.join(MODEL_WEIGHT_FILENAME)),
+                uce_dir: Some(custom_uce_dir.clone()),
+                characters_dir: Some(custom_chars_dir.clone()),
+            };
+            save_config(&cfg).unwrap();
+            assert!(!home.join("config.json.tmp").exists(), "temp file must be renamed away");
+            assert_eq!(load_config(), cfg);
+            assert_eq!(
+                resolve_default_model(),
+                Some(custom_model_dir.join(MODEL_WEIGHT_FILENAME))
+            );
+            assert_eq!(resolve_default_uce_dir(), Some(custom_uce_dir.clone()));
+            assert_eq!(
+                crate::synth::uce::resolve_labels_csv(),
+                Some(custom_uce_dir.join("labels.csv"))
+            );
+            assert_eq!(resolve_default_characters_dir(), Some(custom_chars_dir));
+        } else {
+            // Phase 2: INKPOT_UCE_DIR overrides config.uce_dir and default!
+            let env_uce = root.join("env_uce");
+            assert_eq!(resolve_default_uce_dir(), Some(env_uce.clone()));
+            assert_eq!(
+                crate::synth::uce::resolve_labels_csv(),
+                Some(env_uce.join("labels.csv"))
+            );
+        }
+    }
+
+    #[test]
+    fn init_existing_paths_skips_downloads_and_is_idempotent() {
+        let test_path = "init::tests::init_existing_paths_skips_downloads_and_is_idempotent";
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let tmp = unique_tmp_dir("existing-idempotent");
+            let home = tmp.join("home");
+            let model_dir = tmp.join("existing_model");
+            let uce_dir = tmp.join("existing_uce");
+            let chars_dir = tmp.join("custom_chars");
+            seed_valid_model_dir(&model_dir);
+            seed_valid_uce_dir(&uce_dir);
+
+            // Start a mock HF server to assert ZERO HTTP requests occur.
+            let srv = MockHfServer::start(BTreeMap::new(), BTreeMap::new());
+            let out = run_subproc_test(
+                test_path,
+                &[
+                    ("INKPOT_HOME", home.to_str().unwrap()),
+                    ("INKPOT_HF_BASE_URL", &srv.base_url()),
+                    ("INKPOT_TEST_MODEL", model_dir.to_str().unwrap()),
+                    ("INKPOT_TEST_UCE", uce_dir.to_str().unwrap()),
+                    ("INKPOT_TEST_CHARS", chars_dir.to_str().unwrap()),
+                ],
+                &["INKPOT_UCE_DIR"],
+            );
+            let reqs = srv.stop();
+            assert!(
+                out.status.success(),
+                "subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                reqs.is_empty(),
+                "expected zero HTTP calls for existing paths, got: {reqs:?}"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let model_dir = PathBuf::from(std::env::var("INKPOT_TEST_MODEL").unwrap());
+        let uce_dir = PathBuf::from(std::env::var("INKPOT_TEST_UCE").unwrap());
+        let chars_dir = PathBuf::from(std::env::var("INKPOT_TEST_CHARS").unwrap());
+        let to_args = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() };
+
+        // 1. Run with --no-starters first (passing the .safetensors file directly).
+        let model_file = model_dir.join(MODEL_WEIGHT_FILENAME);
+        assert!(
+            cli(&to_args(&[
+                "--model",
+                model_file.to_str().unwrap(),
+                "--uce-dir",
+                uce_dir.to_str().unwrap(),
+                "--characters",
+                chars_dir.to_str().unwrap(),
+                "--no-pack",
+                "--no-starters",
+                "--yes",
+            ]))
+            .unwrap()
+        );
+        let cfg = load_config();
+        assert_eq!(cfg.model, Some(std::fs::canonicalize(&model_file).unwrap()));
+        assert_eq!(cfg.uce_dir, Some(std::fs::canonicalize(&uce_dir).unwrap()));
+        assert_eq!(
+            cfg.characters_dir,
+            Some(std::fs::canonicalize(&chars_dir).unwrap())
+        );
+        assert!(
+            !chars_dir.join("noir_detective/character.json").exists(),
+            "--no-starters must skip starter synthesis"
+        );
+        // Basis bank should have been installed in $INKPOT_HOME if repo artifacts exist.
+        let home = inkpot_home().unwrap();
+        assert!(home.join(BASIS_FILENAME).is_file());
+
+        // 2. Run again with --model <dir> and starters enabled -> synthesizes all 4 starters.
+        assert!(
+            cli(&to_args(&[
+                "--model",
+                model_dir.to_str().unwrap(),
+                "--uce-dir",
+                uce_dir.to_str().unwrap(),
+                "--no-pack",
+                "--yes",
+            ]))
+            .unwrap()
+        );
+        for id in STARTER_CHARACTERS {
+            assert!(
+                chars_dir.join(id).join("character.json").is_file(),
+                "expected starter {id} to be synthesized"
+            );
+        }
+
+        // 3. Edit one starter's character.json and re-run bare `inkpot init --yes --no-pack` ->
+        //    existing character must remain untouched and config stays intact!
+        let edited_path = chars_dir.join("noir_detective/character.json");
+        let sentinel = r#"{"id":"noir_detective","name":"User Edited Sentinel"}"#;
+        std::fs::write(&edited_path, sentinel).unwrap();
+
+        assert!(cli(&to_args(&["--yes", "--no-pack"])).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&edited_path).unwrap(),
+            sentinel,
+            "re-running init must never overwrite existing character edits"
+        );
+    }
+
+    #[test]
+    fn init_downloads_from_mock_hf_and_resumes_part_files() {
+        let test_path = "init::tests::init_downloads_from_mock_hf_and_resumes_part_files";
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let tmp = unique_tmp_dir("mock-hf");
+            let home = tmp.join("home");
+
+            let model_weights: Vec<u8> = (0..4096u32).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            let model_cfg = b"{\"model_type\":\"inkling2\",\"mock\":true}".to_vec();
+            let model_tok = b"{\"version\":\"1.0\",\"vocab\":{}}".to_vec();
+            let model_tpl = b"{% for m in messages %}{{ m.content }}{% endfor %}".to_vec();
+            let model_gen = b"{\"max_new_tokens\":512}".to_vec();
+
+            let uce_cfg = b"{\"num_features\":62311}".to_vec();
+            let uce_enc: Vec<u8> = (0..1024u32).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+            let uce_labels = b"concept_id,label\n58347,Crisp technical prose\n".to_vec();
+            let uce_emb_cfg = b"{\"hidden_size\":768}".to_vec();
+            let uce_emb_wt: Vec<u8> = (0..2048u32).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
+            let uce_emb_tok = b"{\"model\":{\"vocab\":{},\"merges\":[]}}".to_vec();
+
+            let model_tree = serde_json::json!([
+                {"type": "file", "path": "config.json", "size": model_cfg.len()},
+                {"type": "file", "path": "chat_template.jinja", "size": model_tpl.len()},
+                {"type": "file", "path": "tokenizer.json", "size": model_tok.len()},
+                {"type": "file", "path": "generation_config.json", "size": model_gen.len()},
+                {"type": "file", "path": "model-00001-of-00001.safetensors", "size": model_weights.len(), "lfs": {"oid": "deadbeef", "size": model_weights.len()}},
+                {"type": "file", "path": "README.md", "size": 9999}
+            ])
+            .to_string();
+
+            let uce_tree = serde_json::json!([
+                {"type": "file", "path": "config.json", "size": uce_cfg.len()},
+                {"type": "file", "path": "encoder.safetensors", "size": uce_enc.len(), "lfs": {"oid": "cafebabe", "size": uce_enc.len()}},
+                {"type": "file", "path": "labels.csv", "size": uce_labels.len()},
+                {"type": "directory", "path": "gemma_embedder"},
+                {"type": "file", "path": "gemma_embedder/config.json", "size": uce_emb_cfg.len()},
+                {"type": "file", "path": "gemma_embedder/model.safetensors", "size": uce_emb_wt.len()},
+                {"type": "file", "path": "gemma_embedder/tokenizer.json", "size": uce_emb_tok.len()}
+            ])
+            .to_string();
+
+            let mut trees = BTreeMap::new();
+            trees.insert(format!("/api/models/{MODEL_REPO}/tree/main"), model_tree);
+            trees.insert(format!("/api/models/{UCE_REPO}/tree/main"), uce_tree);
+
+            let mut files = BTreeMap::new();
+            files.insert(format!("/{MODEL_REPO}/resolve/main/config.json"), model_cfg.clone());
+            files.insert(format!("/{MODEL_REPO}/resolve/main/chat_template.jinja"), model_tpl.clone());
+            files.insert(format!("/{MODEL_REPO}/resolve/main/tokenizer.json"), model_tok.clone());
+            files.insert(format!("/{MODEL_REPO}/resolve/main/generation_config.json"), model_gen.clone());
+            files.insert(
+                format!("/{MODEL_REPO}/resolve/main/model-00001-of-00001.safetensors"),
+                model_weights.clone(),
+            );
+            files.insert(format!("/{UCE_REPO}/resolve/main/config.json"), uce_cfg.clone());
+            files.insert(format!("/{UCE_REPO}/resolve/main/encoder.safetensors"), uce_enc.clone());
+            files.insert(format!("/{UCE_REPO}/resolve/main/labels.csv"), uce_labels.clone());
+            files.insert(format!("/{UCE_REPO}/resolve/main/gemma_embedder/config.json"), uce_emb_cfg.clone());
+            files.insert(format!("/{UCE_REPO}/resolve/main/gemma_embedder/model.safetensors"), uce_emb_wt.clone());
+            files.insert(format!("/{UCE_REPO}/resolve/main/gemma_embedder/tokenizer.json"), uce_emb_tok.clone());
+
+            // Pre-seed one already-complete file (`config.json`) and one partial `.part` file
+            // (`model-00001-of-00001.safetensors.part` with first 1000 bytes).
+            let model_dest = home.join("models/Inkling-2-Mini");
+            std::fs::create_dir_all(&model_dest).unwrap();
+            std::fs::write(model_dest.join("config.json"), &model_cfg).unwrap();
+            std::fs::write(
+                model_dest.join("model-00001-of-00001.safetensors.part"),
+                &model_weights[..1000],
+            )
+            .unwrap();
+
+            let srv = MockHfServer::start(trees, files);
+            let out = run_subproc_test(
+                test_path,
+                &[
+                    ("INKPOT_HOME", home.to_str().unwrap()),
+                    ("INKPOT_HF_BASE_URL", &srv.base_url()),
+                    ("HF_TOKEN", "hf_test_secret_token"),
+                ],
+                &["INKPOT_UCE_DIR"],
+            );
+            let reqs = srv.stop();
+            assert!(
+                out.status.success(),
+                "mock HF init failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+
+            // Verify exact bytes landed for every curated file, and non-curated README.md was NOT downloaded.
+            assert_eq!(std::fs::read(model_dest.join("config.json")).unwrap(), model_cfg);
+            assert_eq!(std::fs::read(model_dest.join("chat_template.jinja")).unwrap(), model_tpl);
+            assert_eq!(std::fs::read(model_dest.join("tokenizer.json")).unwrap(), model_tok);
+            assert_eq!(std::fs::read(model_dest.join("generation_config.json")).unwrap(), model_gen);
+            assert_eq!(
+                std::fs::read(model_dest.join("model-00001-of-00001.safetensors")).unwrap(),
+                model_weights
+            );
+            assert!(!model_dest.join("model-00001-of-00001.safetensors.part").exists());
+            assert!(!model_dest.join("README.md").exists(), "non-curated file must not be downloaded");
+
+            let uce_dest = home.join("uce-gemma");
+            assert_eq!(std::fs::read(uce_dest.join("config.json")).unwrap(), uce_cfg);
+            assert_eq!(std::fs::read(uce_dest.join("encoder.safetensors")).unwrap(), uce_enc);
+            assert_eq!(std::fs::read(uce_dest.join("labels.csv")).unwrap(), uce_labels);
+            assert_eq!(std::fs::read(uce_dest.join("gemma_embedder/config.json")).unwrap(), uce_emb_cfg);
+            assert_eq!(std::fs::read(uce_dest.join("gemma_embedder/model.safetensors")).unwrap(), uce_emb_wt);
+            assert_eq!(std::fs::read(uce_dest.join("gemma_embedder/tokenizer.json")).unwrap(), uce_emb_tok);
+
+            // Verify already-complete config.json was skipped (never requested via HTTP).
+            let cfg_path = format!("/{MODEL_REPO}/resolve/main/config.json");
+            assert!(
+                !reqs.iter().any(|r| r.path == cfg_path),
+                "already-complete config.json should not be re-downloaded: {reqs:?}"
+            );
+
+            // Verify model weights used HTTP Range resume starting at byte 1000!
+            let wt_path = format!("/{MODEL_REPO}/resolve/main/model-00001-of-00001.safetensors");
+            let wt_req = reqs
+                .iter()
+                .find(|r| r.path == wt_path)
+                .expect("expected download request for model weights");
+            assert_eq!(
+                wt_req.range.as_deref(),
+                Some("bytes=1000-"),
+                "expected Range resume from pre-seeded 1000-byte .part file"
+            );
+
+            // Verify optional HF_TOKEN was passed via Authorization header and NOT leaked to stdout/stderr.
+            assert!(
+                reqs.iter().all(|r| r.auth.as_deref() == Some("Bearer hf_test_secret_token")),
+                "expected Bearer token on all HF requests: {reqs:?}"
+            );
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("hf_test_secret_token"));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("hf_test_secret_token"));
+
+            // Verify config.json was persisted with canonicalized paths.
+            let cfg: InitConfig =
+                serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
+            assert_eq!(
+                cfg.model,
+                Some(std::fs::canonicalize(model_dest.join(MODEL_WEIGHT_FILENAME)).unwrap())
+            );
+            assert_eq!(cfg.uce_dir, Some(std::fs::canonicalize(&uce_dest).unwrap()));
+            assert_eq!(
+                cfg.characters_dir,
+                Some(std::fs::canonicalize(home.join("characters")).unwrap())
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let args: Vec<String> = ["--yes", "--no-pack", "--no-starters"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(cli(&args).unwrap());
+    }
+
+    #[test]
+    fn init_rejects_invalid_existing_paths_and_traversal() {
+        let test_path = "init::tests::init_rejects_invalid_existing_paths_and_traversal";
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let tmp = unique_tmp_dir("invalid-traversal");
+            let home = tmp.join("home");
+
+            // 1. Validate local path errors directly.
+            let missing_dir = tmp.join("does_not_exist");
+            assert!(validate_existing_model_path(&missing_dir).is_err());
+            assert!(validate_existing_uce_dir(&missing_dir).is_err());
+
+            // Incomplete model dir (missing chat_template.jinja & tokenizer.json).
+            let partial_model = tmp.join("partial_model");
+            std::fs::create_dir_all(&partial_model).unwrap();
+            std::fs::write(partial_model.join(MODEL_WEIGHT_FILENAME), b"w").unwrap();
+            std::fs::write(partial_model.join("config.json"), b"{}").unwrap();
+            let err_m = validate_existing_model_path(&partial_model).unwrap_err();
+            assert!(err_m.contains("chat_template.jinja"), "{err_m}");
+            assert!(err_m.contains("tokenizer.json"), "{err_m}");
+
+            // Non-safetensors file passed to --model.
+            let err_ext = validate_existing_model_path(&partial_model.join("config.json")).unwrap_err();
+            assert!(err_ext.contains(".safetensors"), "{err_ext}");
+
+            // Incomplete uce-gemma dir (missing gemma_embedder/model.safetensors).
+            let partial_uce = tmp.join("partial_uce");
+            std::fs::create_dir_all(partial_uce.join("gemma_embedder")).unwrap();
+            std::fs::write(partial_uce.join("config.json"), b"{}").unwrap();
+            std::fs::write(partial_uce.join("encoder.safetensors"), b"e").unwrap();
+            std::fs::write(partial_uce.join("labels.csv"), b"c,l\n").unwrap();
+            let err_u = validate_existing_uce_dir(&partial_uce).unwrap_err();
+            assert!(err_u.contains("gemma_embedder/model.safetensors"), "{err_u}");
+
+            // Path traversal helper checks.
+            for bad in ["../escape", "a/../../b", "/etc/passwd", "a\\b", "", "./foo"] {
+                assert!(validate_safe_rel_path(bad).is_err(), "must reject {bad:?}");
+            }
+            assert!(validate_safe_rel_path("gemma_embedder/config.json").is_ok());
+
+            // 2. Mock HF server returning a malicious `../escape` path in tree JSON -> must reject!
+            let evil_tree = serde_json::json!([
+                {"type": "file", "path": "../escape", "size": 5},
+                {"type": "file", "path": "config.json", "size": 2}
+            ])
+            .to_string();
+            let mut trees = BTreeMap::new();
+            trees.insert(format!("/api/models/{MODEL_REPO}/tree/main"), evil_tree);
+            let srv = MockHfServer::start(trees, BTreeMap::new());
+
+            let out = run_subproc_test(
+                test_path,
+                &[
+                    ("INKPOT_HOME", home.to_str().unwrap()),
+                    ("INKPOT_HF_BASE_URL", &srv.base_url()),
+                ],
+                &["INKPOT_UCE_DIR"],
+            );
+            let _reqs = srv.stop();
+            assert!(
+                out.status.success(),
+                "traversal subprocess check failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!home.join("models/escape").exists());
+            assert!(!home.join("escape").exists());
+
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let args: Vec<String> = ["--yes", "--no-pack", "--no-starters"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = cli(&args).unwrap_err();
+        assert!(
+            err.contains("unsafe remote file path") || err.contains("traversal"),
+            "expected traversal error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn studio_and_serve_auto_discover_model_from_init_config() {
+        let test_path = "init::tests::studio_and_serve_auto_discover_model_from_init_config";
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let tmp = unique_tmp_dir("auto-discover");
+            let home = tmp.join("home");
+            let out = run_subproc_test(
+                test_path,
+                &[
+                    ("INKPOT_HOME", home.to_str().unwrap()),
+                    ("INKPOT_TEST_ROOT", tmp.to_str().unwrap()),
+                ],
+                &["INKPOT_UCE_DIR"],
+            );
+            assert!(
+                out.status.success(),
+                "auto-discover subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let root = PathBuf::from(std::env::var("INKPOT_TEST_ROOT").unwrap());
+        let to_args = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() };
+
+        // 1. Before init config exists: studio::parse_args(&[]) yields model=None, characters="./characters",
+        //    and studio::run returns the crisp `inkpot init` error!
+        let bare_before = crate::studio::parse_args(&[]).unwrap();
+        assert_eq!(bare_before.model, None);
+        assert_eq!(bare_before.characters, PathBuf::from("characters"));
+        let run_err = crate::studio::run(&bare_before).unwrap_err();
+        assert_eq!(
+            run_err,
+            "no model configured — run `inkpot init` (or pass <model.safetensors> / --server <url>)"
+        );
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let serve_err = crate::serve::refserver::parse_args(&to_args(&["--backend", "ref"]))
+                .unwrap_err();
+            assert!(serve_err.contains("inkpot init"), "{serve_err}");
+            assert!(serve_err.contains("one safetensors file"), "{serve_err}");
+        }
+
+        // 2. Write InitConfig pointing at synthetic model & characters dir.
+        let model_dir = root.join("cfg_model");
+        let chars_dir = root.join("cfg_chars");
+        seed_valid_model_dir(&model_dir);
+        std::fs::create_dir_all(&chars_dir).unwrap();
+        let cfg_model = model_dir.join(MODEL_WEIGHT_FILENAME);
+
+        save_config(&InitConfig {
+            model: Some(cfg_model.clone()),
+            uce_dir: None,
+            characters_dir: Some(chars_dir.clone()),
+        })
+        .unwrap();
+
+        // 3. Bare `inkpot studio` picks up both model & characters_dir from config!
+        let studio_auto = crate::studio::parse_args(&[]).unwrap();
+        assert_eq!(studio_auto.model, Some(cfg_model.clone()));
+        assert_eq!(studio_auto.characters, chars_dir);
+
+        // 4. Explicit positional model & --characters override config.
+        let explicit_model = root.join("other/explicit.safetensors");
+        let explicit_chars = root.join("other_chars");
+        let studio_explicit = crate::studio::parse_args(&to_args(&[
+            explicit_model.to_str().unwrap(),
+            "--characters",
+            explicit_chars.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert_eq!(studio_explicit.model, Some(explicit_model.clone()));
+        assert_eq!(studio_explicit.characters, explicit_chars);
+
+        // Passing --server keeps model = None (does not auto-launch embedded server).
+        let studio_remote =
+            crate::studio::parse_args(&to_args(&["--server", "http://127.0.0.1:18431"])).unwrap();
+        assert_eq!(studio_remote.model, None);
+
+        // 5. `inkpot serve --backend ref` omits positional arg -> picks up config model & characters!
+        #[cfg(not(target_os = "macos"))]
+        {
+            let serve_auto =
+                crate::serve::refserver::parse_args(&to_args(&["--backend", "ref"])).unwrap();
+            assert_eq!(serve_auto.model, cfg_model);
+            assert_eq!(serve_auto.ckpt, model_dir);
+            assert_eq!(serve_auto.characters, Some(chars_dir.clone()));
+
+            // Explicit positional arg & --characters override config.
+            let serve_explicit = crate::serve::refserver::parse_args(&to_args(&[
+                explicit_model.to_str().unwrap(),
+                "--backend",
+                "ref",
+                "--characters",
+                explicit_chars.to_str().unwrap(),
+            ]))
+            .unwrap();
+            assert_eq!(serve_explicit.model, explicit_model);
+            assert_eq!(serve_explicit.characters, Some(explicit_chars));
+        }
+    }
+}
