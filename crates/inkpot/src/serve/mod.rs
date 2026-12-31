@@ -491,4 +491,14 @@ mod tests {
         assert!(err.contains("Inkling-2-Mini-Base"), "{err}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn require_experimental_base_enforces_opt_in() {
+        assert!(require_experimental_base(Trunk::Instruct, false).is_ok());
+        assert!(require_experimental_base(Trunk::Instruct, true).is_ok());
+        assert!(require_experimental_base(Trunk::Base, true).is_ok());
+        let err = require_experimental_base(Trunk::Base, false).unwrap_err();
+        assert_eq!(err, EXPERIMENTAL_BASE_REQUIRED_ERR);
+        assert!(err.contains("--experimental-use-inkling-base"), "{err}");
+    }
 }

@@ -598,12 +598,13 @@ fn exec_new_character(
         .unwrap_or("")
         .to_string();
 
-    let mut fresh = CharacterSpec::default();
-    fresh.id = id.clone();
-    fresh.name = name.to_string();
-    fresh.description = description;
-    fresh.target_trunk = trunk.clone();
-    *spec = fresh;
+    *spec = CharacterSpec {
+        id,
+        name: name.to_string(),
+        description,
+        target_trunk: trunk,
+        ..CharacterSpec::default()
+    };
 
     ToolExecOutcome {
         json_result: json!({
@@ -661,13 +662,14 @@ fn exec_set_identity(
 
     if reset {
         let prev_trunk = spec.target_trunk.clone();
-        let mut fresh = CharacterSpec::default();
-        fresh.target_trunk = if experimental_base {
-            prev_trunk
-        } else {
-            "instruct".into()
+        *spec = CharacterSpec {
+            target_trunk: if experimental_base {
+                prev_trunk
+            } else {
+                "instruct".into()
+            },
+            ..CharacterSpec::default()
         };
-        *spec = fresh;
         updated.push("reset");
     }
     if let Some(t) = parsed_trunk {

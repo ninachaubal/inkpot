@@ -2611,4 +2611,76 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&t.dir);
     }
+
+    #[test]
+    fn experimental_base_flag_gates_explicit_and_auto_detected_base_trunk() {
+        // 1. CLI `--trunk base` fails without `--experimental-use-inkling-base` and succeeds with it.
+        let err = parse_args(&args("m.safetensors --backend ref --trunk base")).unwrap_err();
+        assert_eq!(err, super::super::EXPERIMENTAL_BASE_REQUIRED_ERR);
+
+        let ok_base = parse_args(&args(
+            "m.safetensors --backend ref --trunk base --experimental-use-inkling-base",
+        ))
+        .unwrap();
+        assert_eq!(ok_base.trunk, "base");
+        assert!(ok_base.experimental_base);
+
+        let ok_auto = parse_args(&args("m.safetensors --backend ref --trunk auto")).unwrap();
+        assert_eq!(ok_auto.trunk, "auto");
+        assert!(!ok_auto.experimental_base);
+
+        // 2. Auto-detecting a Base checkpoint (no chat_template.jinja) fails cleanly when
+        //    `experimental_base == false`, and succeeds when `experimental_base == true`.
+        let t = Tiny::new("exp-base-gate");
+        assert!(!t.dir.join("chat_template.jinja").exists());
+
+        let base_args = |allow: bool| Args {
+            model: t.dir.join("model.safetensors"),
+            ckpt: t.dir.clone(),
+            port: 0,
+            max_ctx: 64,
+            threads: 1,
+            chunk: 16,
+            trunk: "auto".into(),
+            experimental_base: allow,
+            edit: None,
+            cartridge: None,
+            characters: None,
+            model_id: None,
+            max_lifetime: None,
+            pidfile: None,
+            record: None,
+            f32_sampler: true,
+            keepalive: None,
+            profile: None,
+            bandwidth: None,
+            max_body: 1 << 20,
+            quiet: true,
+        };
+
+        let auto_err = start_ephemeral(base_args(false)).unwrap_err();
+        assert_eq!(auto_err, super::super::EXPERIMENTAL_BASE_REQUIRED_ERR);
+
+        let pieces: Vec<(u32, Vec<u8>, bool)> = (0..37u32)
+            .map(|i| {
+                if i == 36 {
+                    (i, b"<|endoftext|>".to_vec(), true)
+                } else {
+                    (i, vec![b'a' + (i as u8 % 26)], false)
+                }
+            })
+            .collect();
+        let tok_blocked = Tokenizer::from_pieces(&pieces);
+        let direct_err =
+            start_ephemeral_with(base_args(false), tok_blocked, None, Trunk::Base).unwrap_err();
+        assert_eq!(direct_err, super::super::EXPERIMENTAL_BASE_REQUIRED_ERR);
+
+        let tok_ok = Tokenizer::from_pieces(&pieces);
+        let addr = start_ephemeral_with(base_args(true), tok_ok, None, Trunk::Base).unwrap();
+        let (code, body) = call(addr, "GET", "/health", "");
+        assert_eq!(code, 200, "{body}");
+        let h: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["trunk"].as_str(), Some("base"));
+        assert_eq!(h["model"].as_str(), Some("inkling-2-mini-base"));
+    }
 }

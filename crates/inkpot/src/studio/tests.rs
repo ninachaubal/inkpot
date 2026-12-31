@@ -4320,3 +4320,179 @@ fn mru_external_cli_modification_sorts_to_top_and_handles_malformed_file() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn studio_experimental_base_default_hides_trunk_handles_legacy_base_and_normalizes_on_synth() {
+    let render_text = |app: &mut App, w: u16, h: u16| -> String {
+        let buf = render_to_buffer(app, w, h).unwrap();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let dir = tmp_dir("exp-base-studio");
+    let chars_dir = dir.join("characters");
+    std::fs::create_dir_all(&chars_dir).unwrap();
+
+    // Seed one normal Instruct character and two legacy Base characters on disk.
+    write_test_char_dir(&chars_dir, "instruct_vex", "Vex Calder");
+    for (id, name) in [
+        ("legacy_base", "Old Base Apothecary"),
+        ("legacy_delete", "Disposable Base Char"),
+    ] {
+        let cdir = chars_dir.join(id);
+        std::fs::create_dir_all(&cdir).unwrap();
+        let mut sp = CharacterSpec::default();
+        sp.id = id.into();
+        sp.name = name.into();
+        sp.description = "Leftover Base trunk character".into();
+        sp.target_trunk = "base".into();
+        sp.save(&cdir.join("spec.json")).unwrap();
+        std::fs::write(
+            cdir.join("character.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": id,
+                "name": name,
+                "description": "Leftover Base trunk character",
+                "target_trunk": "base",
+                "scale": 1.0,
+                "default_knobs": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    // 1. Default App (`experimental_base == false`) omits TargetTrunk from Character sheet & Inkblot.
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    assert!(!app.experimental_base);
+    assert!(
+        !app.left_items().contains(&LeftItem::Trunk),
+        "LeftItem::Trunk must be omitted when experimental_base is false"
+    );
+
+    // Top bar has no INSTRUCT/BASE trunk pill by default; Character sheet hides Trunk row.
+    let chat_txt = render_text(&mut app, DUMP_COLS, DUMP_ROWS);
+    assert!(!chat_txt.contains(" BASE (experimental) "), "{chat_txt}");
+    assert!(!chat_txt.contains(" INSTRUCT "), "{chat_txt}");
+    app.switch_flow(TopFlow::Character);
+    let char_txt = render_text(&mut app, DUMP_COLS, DUMP_ROWS);
+    assert!(!char_txt.contains("Trunk  "), "{char_txt}");
+    assert!(!char_txt.contains("Base (experimental)"), "{char_txt}");
+
+    // Inkblot schemas omit `target_trunk` when `experimental_base == false` and reject `"base"`.
+    let schemas_off = super::char_agent::char_agent_all_tool_schemas_for(&app.tools, false, false);
+    for tool_name in ["new_character", "set_identity"] {
+        let tool = schemas_off
+            .iter()
+            .find(|v| v["function"]["name"] == tool_name)
+            .expect("tool present");
+        assert!(
+            tool["function"]["parameters"]["properties"]
+                .get("target_trunk")
+                .is_none(),
+            "{tool_name} must omit target_trunk when experimental_base is false: {tool}"
+        );
+    }
+    let mut tmp_spec = CharacterSpec::default();
+    let rej_set = super::char_agent::execute_char_tool_for(
+        &mut tmp_spec,
+        &[],
+        "set_identity",
+        r#"{"target_trunk":"base"}"#,
+        false,
+    );
+    assert!(rej_set.is_error && !rej_set.mutated_spec);
+    assert!(rej_set.json_result.contains("--experimental-use-inkling-base"));
+    let rej_new = super::char_agent::execute_char_tool_for(
+        &mut tmp_spec,
+        &[],
+        "new_character",
+        r#"{"name":"Raw Base Hero","target_trunk":"base"}"#,
+        false,
+    );
+    assert!(rej_new.is_error && !rej_new.mutated_spec);
+    assert!(rej_new.json_result.contains("--experimental-use-inkling-base"));
+
+    // 2. Legacy `"base"` characters load, switch, and display cleanly without crashing.
+    let legacy_idx = app
+        .models
+        .iter()
+        .position(|m| m.id == "legacy_base")
+        .expect("legacy_base must be loaded");
+    app.select_character_idx(legacy_idx);
+    assert_eq!(app.active_character_id(), "legacy_base");
+    assert_eq!(app.spec.target_trunk, "base");
+    let _ = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+    app.switch_flow(TopFlow::Chat);
+    let _ = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+
+    // 3. Re-synthesizing a legacy `"base"` character while `experimental_base == false`
+    //    normalizes `spec.target_trunk` to `"instruct"` cleanly!
+    app.switch_flow(TopFlow::Character);
+    app.start_synthesize();
+    assert_eq!(app.spec.target_trunk, "instruct");
+    assert!(
+        app.status_msg
+            .as_deref()
+            .is_some_and(|s| s.contains("normalized target_trunk -> instruct")),
+        "status_msg: {:?}",
+        app.status_msg
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.synthesizing && Instant::now() < deadline {
+        app.poll_bg();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.synthesizing, "synthesis timed out");
+    let saved_spec = CharacterSpec::load(&chars_dir.join("legacy_base/spec.json")).unwrap();
+    assert_eq!(saved_spec.target_trunk, "instruct");
+    let saved_char: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(chars_dir.join("legacy_base/character.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved_char["target_trunk"], "instruct");
+
+    // 4. Deleting a legacy `"base"` character via `[d]` in Character Switcher works cleanly.
+    let del_idx = app
+        .models
+        .iter()
+        .position(|m| m.id == "legacy_delete")
+        .expect("legacy_delete must be loaded");
+    app.select_character_idx(del_idx);
+    assert_eq!(app.spec.target_trunk, "base");
+    app.open_char_switcher_modal();
+    app.on_key(key(KeyCode::Char('d')));
+    assert!(
+        matches!(
+            &app.modal,
+            Some(Modal::ConfirmDeleteCharacter { id, .. }) if id == "legacy_delete"
+        ),
+        "expected ConfirmDeleteCharacter for legacy_delete, got {:?}",
+        app.modal
+    );
+    app.on_key(key(KeyCode::Char('y')));
+    assert!(!chars_dir.join("legacy_delete").exists());
+    assert!(!app.models.iter().any(|m| m.id == "legacy_delete"));
+    let _ = render_to_buffer(&mut app, DUMP_COLS, DUMP_ROWS).unwrap();
+
+    // 5. Enabling `experimental_base = true` restores `LeftItem::Trunk` and Inkblot `"target_trunk"`.
+    app.experimental_base = true;
+    assert!(app.left_items().contains(&LeftItem::Trunk));
+    let schemas_on = super::char_agent::char_agent_all_tool_schemas_for(&app.tools, false, true);
+    for tool_name in ["new_character", "set_identity"] {
+        let tool = schemas_on
+            .iter()
+            .find(|v| v["function"]["name"] == tool_name)
+            .expect("tool present");
+        assert!(
+            tool["function"]["parameters"]["properties"]
+                .get("target_trunk")
+                .is_some(),
+            "{tool_name} must expose target_trunk when experimental_base is true: {tool}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

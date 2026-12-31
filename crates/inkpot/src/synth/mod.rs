@@ -619,4 +619,147 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn experimental_base_flag_gates_synth_and_build_basis() {
+        let to_args = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() };
+
+        // 1. `inkpot synth --trunk base` requires `--experimental-use-inkling-base`.
+        let err = parse_args(&to_args(&[
+            "--spec",
+            "s.json",
+            "--out",
+            "out_dir",
+            "--trunk",
+            "base",
+        ]))
+        .unwrap_err();
+        assert_eq!(err, crate::serve::EXPERIMENTAL_BASE_REQUIRED_ERR);
+
+        let ok = parse_args(&to_args(&[
+            "--spec",
+            "s.json",
+            "--out",
+            "out_dir",
+            "--trunk",
+            "base",
+            "--experimental-use-inkling-base",
+        ]))
+        .unwrap();
+        match ok {
+            SynthCommand::Synth(a) => {
+                assert_eq!(a.trunk.as_deref(), Some("base"));
+                assert!(a.experimental_base);
+            }
+            SynthCommand::BuildBasis(_) => panic!("expected SynthCommand::Synth"),
+        }
+
+        // 2. `inkpot synth --build-basis --trunk base` requires `--experimental-use-inkling-base`.
+        let bb_err = parse_args(&to_args(&[
+            "--build-basis",
+            "--model",
+            "m.safetensors",
+            "--trunk",
+            "base",
+        ]))
+        .unwrap_err();
+        assert_eq!(bb_err, crate::serve::EXPERIMENTAL_BASE_REQUIRED_ERR);
+
+        let bb_ok = parse_args(&to_args(&[
+            "--build-basis",
+            "--model",
+            "m.safetensors",
+            "--trunk",
+            "base",
+            "--experimental-use-inkling-base",
+        ]))
+        .unwrap();
+        match bb_ok {
+            SynthCommand::BuildBasis(a) => {
+                assert_eq!(a.trunk, "base");
+                assert!(a.experimental_base);
+            }
+            SynthCommand::Synth(_) => panic!("expected SynthCommand::BuildBasis"),
+        }
+
+        let bb_inst = parse_args(&to_args(&["--build-basis", "--model", "m.safetensors"])).unwrap();
+        match bb_inst {
+            SynthCommand::BuildBasis(a) => {
+                assert_eq!(a.trunk, "instruct");
+                assert!(!a.experimental_base);
+            }
+            SynthCommand::Synth(_) => panic!("expected SynthCommand::BuildBasis"),
+        }
+
+        // 3. A spec with `target_trunk: "base"` fails without the flag, succeeds when overridden
+        //    with `--trunk instruct`, and succeeds with `--experimental-use-inkling-base`.
+        let tmp = std::env::temp_dir().join(format!("inkpot-exp-base-synth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let base_spec = tmp.join("base_spec.json");
+        std::fs::write(
+            &base_spec,
+            r#"{
+              "id": "legacy_base_test",
+              "name": "Legacy Base",
+              "description": "Test legacy base spec",
+              "target_trunk": "base",
+              "dials": {"warmth": 0.4}
+            }"#,
+        )
+        .unwrap();
+
+        let out_blocked = tmp.join("out_blocked");
+        let spec_err = cli(&to_args(&[
+            "--spec",
+            base_spec.to_str().unwrap(),
+            "--out",
+            out_blocked.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert_eq!(spec_err, crate::serve::EXPERIMENTAL_BASE_REQUIRED_ERR);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let inst_basis = root.join("artifacts/inkpot-basis-v1.safetensors");
+        if inst_basis.is_file() {
+            // Overriding with `--trunk instruct` works without `--experimental-use-inkling-base`.
+            let out_inst = tmp.join("out_inst");
+            assert!(
+                cli(&to_args(&[
+                    "--spec",
+                    base_spec.to_str().unwrap(),
+                    "--trunk",
+                    "instruct",
+                    "--out",
+                    out_inst.to_str().unwrap(),
+                ]))
+                .unwrap()
+            );
+            let cj: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(out_inst.join("character.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cj["target_trunk"], "instruct");
+
+            // Passing `--experimental-use-inkling-base` allows synthesizing the Base spec cleanly.
+            let out_base = tmp.join("out_base");
+            assert!(
+                cli(&to_args(&[
+                    "--spec",
+                    base_spec.to_str().unwrap(),
+                    "--experimental-use-inkling-base",
+                    "--out",
+                    out_base.to_str().unwrap(),
+                ]))
+                .unwrap()
+            );
+            let cj_base: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(out_base.join("character.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cj_base["target_trunk"], "base");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

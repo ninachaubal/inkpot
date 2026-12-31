@@ -902,6 +902,7 @@ pub fn synthesize_character(char_dir: &Path, spec: &CharacterSpec) -> Result<Syn
         "id": spec.id,
         "name": spec.name,
         "description": spec.description,
+        "target_trunk": spec.target_trunk,
         "system_prompt": spec.derive_system_prompt(),
         "scale": 1.0,
         "default_knobs": default_knobs,
