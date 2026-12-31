@@ -730,6 +730,8 @@ impl PfPlan {
         let tiles = take_ints(3 * max_tiles);
         let ntiles = take_ints(4);
         let persistent_floats = a.p;
+        // Guarantee taps final-hidden scratch (3 * rows * hidden) fits even for small chunk sizes.
+        let taps_scratch = persistent_floats + 3 * ((rows * c.hidden).div_ceil(4) * 4);
         PfPlan {
             chunk,
             rows,
@@ -746,7 +748,7 @@ impl PfPlan {
             tiles,
             ntiles,
             max_tiles,
-            arena_floats: a.smax.max(persistent_floats),
+            arena_floats: a.smax.max(taps_scratch),
             persistent_floats,
             ints,
         }

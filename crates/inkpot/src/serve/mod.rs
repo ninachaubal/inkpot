@@ -11,6 +11,7 @@ pub mod chat;
 pub mod check;
 pub mod http;
 pub mod sample;
+pub mod spec;
 pub mod state;
 pub mod sched;
 #[cfg(target_os = "macos")]

@@ -91,7 +91,7 @@ pub fn sample_only(logits: &[f32], only: &[u32], p: &Params, rng: &mut Rng) -> u
 
 /// Probabilities below this are left out of the top_p sort; exact unless top_p is within the
 /// left-out mass (≤ vocab × 1e-9 ≈ 2e-4) of 1, when everything is sorted.
-const NUCLEUS_FLOOR: f64 = 1e-9;
+pub(crate) const NUCLEUS_FLOOR: f64 = 1e-9;
 
 pub fn sample(logits: &[f32], banned: &[u32], p: &Params, rng: &mut Rng) -> u32 {
     if p.greedy() {
@@ -126,7 +126,7 @@ thread_local! {
 /// [-0.5, 0.5] with a degree-6 polynomial (relative error about 2e-7 near 0, growing with |x|: the product x log2 e rounds in f32). Below -87 it is 0. (The host audit's
 /// `alt.rs`.)
 #[inline(always)]
-fn exp_f32(x: f32) -> f32 {
+pub(crate) fn exp_f32(x: f32) -> f32 {
     let x = x.max(-87.0);
     let t = x * std::f32::consts::LOG2_E;
     // Round to nearest with the 1.5 * 2^23 trick (vectorises; |t| < 2^22 here).

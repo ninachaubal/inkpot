@@ -1272,8 +1272,8 @@ impl<'a> Engine<'a> {
         Ok(s)
     }
 
-    /// S1c: turn the session's taps on, a ring of `rows` positions (`TAPS_RING` for the draft).
-    pub fn taps_on(&self, s: &mut Session, rows: usize) -> Result<(), String> {
+    /// Allocate a standalone `TapsRing` of `rows` positions (4 × hidden floats per row).
+    pub fn taps_ring(&self, rows: usize) -> Result<TapsRing, String> {
         let d = self.cfg.hidden;
         if rows == 0 || u32::try_from(rows * 4 * d).is_err() {
             return Err(format!("a taps ring of {rows} rows"));
@@ -1285,7 +1285,12 @@ impl<'a> Engine<'a> {
         }
         let buf = self.gpu.buffer(rows * 4 * d * 4)?;
         metal::buffer_slice_mut::<f32>(&buf, rows * 4 * d).fill(0.0);
-        s.taps = Some(TapsRing { buf, rows, hidden: d });
+        Ok(TapsRing { buf, rows, hidden: d })
+    }
+
+    /// Turn the session's taps on, a ring of `rows` positions (`TAPS_RING` for the draft).
+    pub fn taps_on(&self, s: &mut Session, rows: usize) -> Result<(), String> {
+        s.taps = Some(self.taps_ring(rows)?);
         Ok(())
     }
 

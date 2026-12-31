@@ -335,6 +335,36 @@ impl<'a> Drafter<'a> {
         Context { n, k: ks, v: vs, f_rnn }
     }
 
+    /// An empty context, for incremental `context_extend`.
+    pub fn context_empty(&self) -> Context {
+        let l = self.cfg.layers;
+        Context { n: 0, k: vec![Vec::new(); l], v: vec![Vec::new(); l], f_rnn: Vec::new() }
+    }
+
+    /// Build `context` piece by piece: the rows of `taps` are positions `cx.n .. cx.n + rows`,
+    /// appended to `cx` (keys roped at their absolute position). Pieces in order give `context`
+    /// of the whole text bit for bit.
+    pub fn context_extend(&self, cx: &mut Context, taps: &Taps) {
+        let c = &self.cfg;
+        let (n, first) = (taps.rows(), cx.n);
+        let (hd, kvd) = (c.head_dim, c.kv_heads * c.head_dim);
+        for (l, ly) in self.layers.iter().enumerate() {
+            let mixed = mix_rmsnorm(&taps.data, &self.alpha[l], &ly.dflare_norm, c.eps);
+            let k = matmul(&ly.k_ctx, &mixed, n);
+            let mut k = rms_weighted(&k, &ly.k_norm_ctx, c.eps, false, false);
+            k.par_chunks_mut(kvd).enumerate().for_each(|(p, row)| rope(row, first + p, hd, c.theta));
+            cx.k[l].extend_from_slice(&k);
+            cx.v[l].extend_from_slice(&matmul(&ly.v_ctx, &mixed, n));
+        }
+        cx.f_rnn.extend_from_slice(&mix_rmsnorm(&taps.data, &self.alpha[c.layers], &self.markov_norm, c.eps));
+        cx.n += n;
+    }
+
+    /// The Markov fold (`[vocab][rank]`, f32) and its bias (`[vocab]`) as `load` made them.
+    pub fn fold(&self) -> (&[f32], &[f32]) {
+        (&self.fold, &self.fold_bias)
+    }
+
     /// The block forward and the Markov chain at each anchor m of `anchors` (the committed text is
     /// seq[0..m], its taps the context; the anchor is seq[m], not yet fed). `window`: attend the newest
     /// `window` committed positions (omlx: 1,023), or all of them. Anchors are independent rows, so a
@@ -553,6 +583,98 @@ mod tests {
             dot(&x, &y)
         };
         assert!((score(10, 3) - score(107, 100)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn context_in_pieces_is_the_whole() {
+        let (h, hd, l) = (8usize, 4usize, 2usize);
+        let mut s = 1u64;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((s >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+                })
+                .collect()
+        };
+        let mats: Vec<Vec<u16>> = (0..2 * l)
+            .map(|_| rnd(hd * h).into_iter().map(f32_to_bf16).collect())
+            .collect();
+        let norms: Vec<Vec<f32>> = (0..2 * l + 1).map(|_| rnd(h)).collect();
+        let kn: Vec<Vec<f32>> = (0..l).map(|_| rnd(hd)).collect();
+        let empty = || Bf16Mat { data: &[], rows: 0, cols: 0 };
+        let layers: Vec<DLayer> = (0..l)
+            .map(|i| DLayer {
+                input_norm: vec![],
+                post_norm: vec![],
+                dflare_norm: norms[i].clone(),
+                q: empty(),
+                k: empty(),
+                v: empty(),
+                o: empty(),
+                k_ctx: Bf16Mat { data: &mats[2 * i], rows: hd, cols: h },
+                v_ctx: Bf16Mat { data: &mats[2 * i + 1], rows: hd, cols: h },
+                q_norm: vec![],
+                k_norm: vec![],
+                k_norm_ctx: kn[i].clone(),
+                gate: empty(),
+                up: empty(),
+                down: empty(),
+            })
+            .collect();
+        let cfg = DraftConfig {
+            hidden: h,
+            layers: l,
+            heads: 1,
+            kv_heads: 1,
+            head_dim: hd,
+            inter: 0,
+            eps: 1e-6,
+            theta: 1e6,
+            rank: 0,
+            block: 8,
+            sliding_window: 4,
+            target_layer_ids: vec![],
+            local_layer_ids: vec![0],
+        };
+        let dr = Drafter {
+            cfg,
+            layers,
+            norm: vec![],
+            mask_embed: vec![],
+            alpha: vec![vec![0.5, 0.25, 0.125, 0.125], vec![0.25, 0.25, 0.25, 0.25], vec![0.1, 0.2, 0.3, 0.4]],
+            w1: empty(),
+            rnn: empty(),
+            rnn_bias: vec![],
+            markov_norm: norms[2 * l].clone(),
+            fold: vec![],
+            fold_bias: vec![],
+            vocab: 0,
+            softcap: 30.0,
+            sha256: String::new(),
+        };
+        let n = 11;
+        let mut all = Taps::new([1, 2, 3], h);
+        all.data = rnd(n * taps::SLOTS * h).iter().map(|x| x * 3.0).collect();
+        let whole = dr.context(&all);
+        let mut cx = dr.context_empty();
+        let w = taps::SLOTS * h;
+        for (a, b) in [(0, 3), (3, 4), (4, 11)] {
+            let mut t = Taps::new([1, 2, 3], h);
+            t.data = all.data[a * w..b * w].to_vec();
+            dr.context_extend(&mut cx, &t);
+        }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        assert_eq!(cx.n, whole.n);
+        for i in 0..l {
+            assert_eq!(bits(&cx.k[i]), bits(&whole.k[i]), "layer {i} keys");
+            assert_eq!(bits(&cx.v[i]), bits(&whole.v[i]), "layer {i} values");
+        }
+        assert_eq!(bits(&cx.f_rnn), bits(&whole.f_rnn));
+        // The keys are roped at their absolute positions: a piece alone (from 0) differs past position 0.
+        let mut t = Taps::new([1, 2, 3], h);
+        t.data = all.data[4 * w..11 * w].to_vec();
+        assert_ne!(bits(&dr.context(&t).k[0][hd..]), bits(&whole.k[0][4 * hd + hd..]));
     }
 
     #[test]

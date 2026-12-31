@@ -14,6 +14,7 @@ pub mod edit;
 pub use crate::dist;
 pub mod engine;
 pub mod grouped;
+pub mod mtp;
 pub mod prefill;
 pub mod rows;
 pub mod verify;
@@ -37,3 +38,5 @@ mod tests_z1;
 mod tests_s1a;
 #[cfg(test)]
 mod tests_cartridge;
+#[cfg(test)]
+mod tests_mtp;

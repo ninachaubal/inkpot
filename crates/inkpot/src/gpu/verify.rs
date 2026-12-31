@@ -61,13 +61,23 @@ pub struct Verifier {
 }
 
 impl Verifier {
-    /// "a1" (each row's core, in row order) or "a2" (Z2's one dispatch; "a2-d128" its head-size-128 form).
+    /// "a1" (each row's core, in row order) or "a2" (one dispatch; "a2-d128" its head-size-128 form).
     pub fn attn_name(&self) -> &'static str {
         match (self.one.core, self.one.d128) {
             (false, _) => "a1",
             (true, false) => "a2",
             (true, true) => "a2-d128",
         }
+    }
+
+    /// Zero-copy unified-memory slice of row `k`'s logits (`unpadded_vocab` f32s) after `verify_rows`.
+    pub fn logits<'r>(&'r self, eng: &Engine, k: usize) -> &'r [f32] {
+        self.rows.logits(eng, k)
+    }
+
+    /// Total GPU buffer bytes held by this verifier (rows + conv table + conv snapshot).
+    pub fn bytes(&self) -> usize {
+        self.rows.arena.length() + self.rows.ints.length() + self.regs.length() + self.snap.length()
     }
 }
 
@@ -109,6 +119,19 @@ impl Engine<'_> {
     /// command buffer; KV and conv written in row order after the parity row 0 reads is copied. Does not move `s.pos`
     /// (`commit_rows` does). Each row's logits are then `v.rows.logits(eng, j)` and its experts `v.rows.chosen`.
     pub fn verify_rows(&self, v: &Verifier, s: &mut Session, toks: &[u32], want_top2: bool, profile: bool) -> Result<(StepStats, Vec<RowOut>), String> {
+        self.verify_rows_with_adapter(v, s, toks, want_top2, profile, None)
+    }
+
+    /// Multi-row speculative verify with an optional active character cartridge/knob LoRA adapter.
+    pub fn verify_rows_with_adapter(
+        &self,
+        v: &Verifier,
+        s: &mut Session,
+        toks: &[u32],
+        want_top2: bool,
+        profile: bool,
+        adapter: Option<&super::cartridge::GpuActiveAdapter>,
+    ) -> Result<(StepStats, Vec<RowOut>), String> {
         let n = toks.len();
         let p = s.pos;
         if n == 0 || n > v.nmax {
@@ -159,7 +182,7 @@ impl Engine<'_> {
         for j in 0..n {
             let mut cap = Rec::new(&self.gpu.queue, false);
             cap.capture = Some(Vec::new());
-            self.encode_at(&mut cap, s, p + j, true)?;
+            self.encode_at_with_adapter(&mut cap, s, p + j, true, adapter)?;
             let l = cap.capture.take().unwrap();
             if v.one.core && n >= 2 {
                 // A2: the core twin runs the merges; a merge follows its core directly (encode_visit).

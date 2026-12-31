@@ -1433,7 +1433,7 @@ pub fn parse_knob_flags(items: &[String]) -> Result<BTreeMap<String, f32>, Strin
 /// Validate that `inkpot run --cartridge` / `--knob` is not combined with unsupported diagnostic modes.
 pub fn validate_run_cartridge_flags(
     has_cartridge_or_knob: bool,
-    has_spec: bool,
+    _has_spec: bool,
     has_spec_cost: bool,
     has_compare_prefill: bool,
     check_kernels: bool,
@@ -1443,9 +1443,6 @@ pub fn validate_run_cartridge_flags(
     }
     if has_spec_cost {
         return Err("--cartridge / --knob is not supported with --spec-cost".into());
-    }
-    if has_spec {
-        return Err("--cartridge / --knob is not supported with --spec".into());
     }
     if has_compare_prefill {
         return Err("--cartridge / --knob is not supported with --compare-prefill".into());
@@ -2178,7 +2175,8 @@ mod tests {
     fn validate_run_cartridge_flags_rejects_unsupported_modes() {
         assert!(validate_run_cartridge_flags(false, true, true, true, true).is_ok());
         assert!(validate_run_cartridge_flags(true, false, false, false, false).is_ok());
-        assert!(validate_run_cartridge_flags(true, true, false, false, false).unwrap_err().contains("--spec"));
+        // Speculative verify supports cartridges and live knobs via verify_rows_with_adapter.
+        assert!(validate_run_cartridge_flags(true, true, false, false, false).is_ok());
         assert!(validate_run_cartridge_flags(true, true, true, false, false).unwrap_err().contains("--spec-cost"));
         assert!(validate_run_cartridge_flags(true, false, false, true, false).unwrap_err().contains("--compare-prefill"));
         assert!(validate_run_cartridge_flags(true, false, false, false, true).unwrap_err().contains("--check-kernels"));

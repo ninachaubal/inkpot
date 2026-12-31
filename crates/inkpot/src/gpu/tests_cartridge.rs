@@ -455,3 +455,93 @@ fn gpu_cartridge_rank16_and_safe_tanh_overflow_and_nan_passthrough() {
         );
     });
 }
+
+#[test]
+fn gpu_cartridge_verify_rows_with_adapter_matches_solo_bit_for_bit() {
+    let json = mid_config();
+    crate::pack::tests::with_model_pack(&tiny_model_of(&json), |model, pack| {
+        let st = SafeTensors::open(model).unwrap();
+        let cfg = TextConfig::from_json(&json).unwrap();
+        let pk = crate::pack::Pack::open(pack).unwrap();
+        let src: &dyn Bf16Source = &pk;
+
+        let rw_raw = Weights::new(&st, cfg.clone()).unwrap();
+        let rw_pk = Weights::with_source(&st, cfg.clone(), Some(src)).unwrap();
+        let eng_raw = Engine::with_pack(&st, &rw_raw, KvFormat::F32, None).unwrap();
+        let eng_pk = Engine::with_pack(&st, &rw_pk, KvFormat::F32, Some(&pk)).unwrap();
+
+        let cart = synthetic_all_targets_cartridge(&cfg);
+        let overrides = BTreeMap::from([("warmth".into(), 1.0f32), ("economy".into(), 0.75f32)]);
+
+        for (label, eng) in [("raw", &eng_raw), ("packed", &eng_pk)] {
+            let gad = GpuCartridge::upload(&eng.gpu, &cart).unwrap().activate(&overrides).unwrap();
+            let v = eng.verifier(8, "a2").unwrap();
+
+            // Reference solo 1-row trace over all 12 tokens.
+            let mut solo = eng.session(24).unwrap();
+            let mut solo_bits = Vec::new();
+            let mut solo_digests = Vec::new();
+            for &tok in &TOKENS {
+                eng.step_with_adapter(&mut solo, tok, true, false, Some(&gad)).unwrap();
+                solo_bits.push(eng.logits().iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+                solo_digests.push(eng.state_digest(&solo));
+            }
+
+            // Exercise verify_rows_with_adapter + commit_rows across partial & full commits
+            // (including rollbacks with a < n - 1 and full accepts with a == n - 1) + continuation!
+            for (n_verify, commit_a) in [(4usize, 0usize), (4, 2), (4, 3), (6, 1), (6, 5)] {
+                let mut sv = eng.session_verify(24, 8).unwrap();
+                // Prime 3 prefix positions first so conv parities & KV are non-trivial.
+                for &tok in &TOKENS[..3] {
+                    eng.step_with_adapter(&mut sv, tok, true, false, Some(&gad)).unwrap();
+                }
+                let p0 = sv.pos;
+                // Feed [TOKENS[p0], ..., TOKENS[p0 + commit_a], bogus rejected drafts...].
+                let mut batch = Vec::with_capacity(n_verify);
+                for j in 0..n_verify {
+                    if j <= commit_a {
+                        batch.push(TOKENS[p0 + j]);
+                    } else {
+                        batch.push((TOKENS[p0 + j] + 7) % cfg.unpadded_vocab as u32);
+                    }
+                }
+                let (_, outs) = eng
+                    .verify_rows_with_adapter(&v, &mut sv, &batch, false, false, Some(&gad))
+                    .unwrap();
+                for j in 0..=commit_a {
+                    let got: Vec<u32> = v.logits(eng, j).iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(
+                        got,
+                        solo_bits[p0 + j],
+                        "{label} (n={n_verify}, a={commit_a}) verify row {j} logits diverged from solo"
+                    );
+                    assert_eq!(
+                        outs[j].argmax.0,
+                        solo_bits[p0 + j]
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| f32::from_bits(*a.1).total_cmp(&f32::from_bits(*b.1)).then(b.0.cmp(&a.0)))
+                            .unwrap()
+                            .0 as u32
+                    );
+                }
+                eng.commit_rows(&v, &mut sv, commit_a).unwrap();
+                assert_eq!(sv.pos, p0 + commit_a + 1);
+                assert_eq!(
+                    eng.state_digest(&sv),
+                    solo_digests[p0 + commit_a],
+                    "{label} (n={n_verify}, a={commit_a}) committed state digest diverged from solo"
+                );
+                // Step remaining tokens after rollback to prove KV & conv parities remain bit-exact!
+                for pos in sv.pos..TOKENS.len() {
+                    eng.step_with_adapter(&mut sv, TOKENS[pos], true, false, Some(&gad)).unwrap();
+                    let got: Vec<u32> = eng.logits().iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(
+                        got, solo_bits[pos],
+                        "{label} (n={n_verify}, a={commit_a}) post-rollback step pos {pos} diverged"
+                    );
+                }
+            }
+        }
+    });
+}
