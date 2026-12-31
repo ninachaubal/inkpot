@@ -1355,9 +1355,9 @@ impl App {
                         } else {
                             self.active_char_idx = Self::pick_default_char_idx(&self.models);
                         }
-                    } else if self.models.len() > 1 && self.active_char_idx == 0 {
-                        self.active_char_idx = Self::pick_default_char_idx(&self.models);
-                    } else if self.active_char_idx >= self.models.len() {
+                    } else if (self.models.len() > 1 && self.active_char_idx == 0)
+                        || self.active_char_idx >= self.models.len()
+                    {
                         self.active_char_idx = Self::pick_default_char_idx(&self.models);
                     }
                     if let Some(id) = prev_ab_a_id {

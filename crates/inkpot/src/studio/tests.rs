@@ -3924,3 +3924,376 @@ fn char_delete_cancel_with_esc_leaves_disk_untouched() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn set_file_mtime_ms(path: &std::path::Path, unix_ms: u64) {
+    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(unix_ms))
+        .unwrap();
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn non_base_model_ids(app: &App) -> Vec<String> {
+    app.models
+        .iter()
+        .filter(|m| !m.is_base)
+        .map(|m| m.id.clone())
+        .collect()
+}
+
+#[test]
+fn mru_startup_orders_by_mru_and_disk_mtime_not_alphabetically() {
+    // 1. Persisted .inkpot-mru.json governs startup order without clobbering timestamps.
+    let dir = tmp_dir("mru-startup-json");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "alpha", "Alpha Sage");
+    write_test_char_dir(&chars_dir, "middle", "Middle Tinker");
+    write_test_char_dir(&chars_dir, "zebra", "Zebra Oracle");
+
+    let base_ts = now_unix_ms() + 60_000;
+    let mut seed = std::collections::BTreeMap::new();
+    seed.insert("alpha".to_string(), base_ts + 10);
+    seed.insert("middle".to_string(), base_ts + 20);
+    seed.insert("zebra".to_string(), base_ts + 30);
+    super::app::save_mru_map(&chars_dir, &seed);
+
+    let app = App::new(None, chars_dir.clone(), dir.clone());
+    assert!(app.models[0].is_base, "base model must stay at index 0");
+    assert_eq!(non_base_model_ids(&app), vec!["zebra", "middle", "alpha"]);
+    assert_eq!(app.active_character_id(), "zebra");
+    // Passive startup must NOT clobber persisted MRU timestamps.
+    assert_eq!(super::app::load_mru_map(&chars_dir), seed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. With no .inkpot-mru.json, disk mtime descending governs startup order.
+    let dir2 = tmp_dir("mru-startup-mtime");
+    let chars_dir2 = dir2.join("characters");
+    write_test_char_dir(&chars_dir2, "alpha", "Alpha Sage");
+    write_test_char_dir(&chars_dir2, "middle", "Middle Tinker");
+    write_test_char_dir(&chars_dir2, "zebra", "Zebra Oracle");
+
+    let future = now_unix_ms() + 60_000;
+    set_file_mtime_ms(&chars_dir2.join("alpha").join("spec.json"), future + 1_000);
+    set_file_mtime_ms(&chars_dir2.join("zebra").join("spec.json"), future + 2_000);
+    set_file_mtime_ms(&chars_dir2.join("middle").join("spec.json"), future + 3_000);
+
+    let app2 = App::new(None, chars_dir2.clone(), dir2.clone());
+    assert!(app2.models[0].is_base);
+    assert_eq!(non_base_model_ids(&app2), vec!["middle", "zebra", "alpha"]);
+    assert_eq!(app2.active_character_id(), "middle");
+
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn mru_switch_updates_models_switcher_threads_rail_persists_and_survives_restart() {
+    let dir = tmp_dir("mru-switch-persist");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "alpha", "Alpha Sage");
+    write_test_char_dir(&chars_dir, "middle", "Middle Tinker");
+    write_test_char_dir(&chars_dir, "zebra", "Zebra Oracle");
+
+    let base_ts = now_unix_ms() + 60_000;
+    let mut seed = std::collections::BTreeMap::new();
+    seed.insert("alpha".to_string(), base_ts + 10);
+    seed.insert("middle".to_string(), base_ts + 20);
+    seed.insert("zebra".to_string(), base_ts + 30);
+    super::app::save_mru_map(&chars_dir, &seed);
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    assert_eq!(non_base_model_ids(&app), vec!["zebra", "middle", "alpha"]);
+
+    // 1. Switch to oldest character ("alpha") via Character Switcher -> jumps to #1 everywhere.
+    app.open_char_switcher_modal();
+    let alpha_row = match &app.modal {
+        Some(Modal::CharSwitcher(cs)) => cs
+            .rows
+            .iter()
+            .position(|r| matches!(r, super::app::CharSwitcherRow::Model(mi) if app.models[*mi].id == "alpha"))
+            .unwrap(),
+        other => panic!("expected CharSwitcher, got {other:?}"),
+    };
+    if let Some(Modal::CharSwitcher(ref mut cs)) = app.modal {
+        cs.cursor = alpha_row;
+    }
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(app.active_character_id(), "alpha");
+    assert_eq!(non_base_model_ids(&app), vec!["alpha", "zebra", "middle"]);
+
+    // Verify CharSwitcher lists non-base models in MRU order with alpha at top.
+    app.open_char_switcher_modal();
+    let switcher_ids: Vec<String> = match &app.modal {
+        Some(Modal::CharSwitcher(cs)) => cs
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                super::app::CharSwitcherRow::Model(mi) if !app.models[*mi].is_base => {
+                    Some(app.models[*mi].id.clone())
+                }
+                _ => None,
+            })
+            .collect(),
+        other => panic!("expected CharSwitcher, got {other:?}"),
+    };
+    assert_eq!(switcher_ids, vec!["alpha", "zebra", "middle"]);
+    app.on_key(key(KeyCode::Esc));
+
+    // Verify left THREADS rail lists characters in MRU order with alpha at top.
+    let _ = render_to_buffer(&mut app, 128, 38).unwrap();
+    let rail_ids: Vec<String> = app
+        .hits
+        .thread_char_rows
+        .iter()
+        .map(|(_, idx)| app.models[*idx].id.clone())
+        .collect();
+    assert_eq!(rail_ids, vec!["alpha", "zebra", "middle"]);
+
+    // 2. Click "middle" in the left THREADS rail -> bumps "middle" to #1 and persists.
+    let middle_rect = app
+        .hits
+        .thread_char_rows
+        .iter()
+        .find(|(_, idx)| app.models[*idx].id == "middle")
+        .unwrap()
+        .0;
+    app.on_mouse(mouse_click(middle_rect.x + 2, middle_rect.y));
+    assert_eq!(app.active_character_id(), "middle");
+    assert_eq!(non_base_model_ids(&app), vec!["middle", "alpha", "zebra"]);
+
+    let persisted = super::app::load_mru_map(&chars_dir);
+    assert!(persisted["middle"] > persisted["alpha"]);
+    assert!(persisted["alpha"] > persisted["zebra"]);
+
+    // 3. Fresh App::new restart opens directly on "middle" in exact persisted MRU order.
+    let restarted = App::new(None, chars_dir.clone(), dir.clone());
+    assert_eq!(restarted.active_character_id(), "middle");
+    assert_eq!(non_base_model_ids(&restarted), vec!["middle", "alpha", "zebra"]);
+    assert!(
+        !restarted
+            .models
+            .iter()
+            .any(|m| m.id.contains("inkpot-mru")),
+        "dotfile must never be loaded as a character"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mru_synthesize_new_z_character_places_it_at_top() {
+    let dir = tmp_dir("mru-synth-new");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "alpha", "Alpha Sage");
+    write_test_char_dir(&chars_dir, "beta", "Beta Tinker");
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    app.touch_character_mru("alpha");
+    assert_eq!(non_base_model_ids(&app)[0], "alpha");
+
+    // Draft & synthesize a Z-named character ("zara_oracle").
+    app.spec = CharacterSpec::default();
+    app.spec.id = "zara_oracle".into();
+    app.spec.name = "Zara Oracle".into();
+    app.spec.description = "Cryptic desert seer".into();
+    app.loaded_char_id = None;
+    app.dirty = true;
+    app.start_synthesize();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && app.synthesizing {
+        app.poll_bg();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.synthesizing);
+    assert_eq!(app.active_character_id(), "zara_oracle");
+    assert_eq!(non_base_model_ids(&app)[0], "zara_oracle");
+
+    let persisted = super::app::load_mru_map(&chars_dir);
+    assert!(persisted["zara_oracle"] > persisted["alpha"]);
+
+    // Fresh restart opens directly on zara_oracle.
+    let restarted = App::new(None, chars_dir.clone(), dir.clone());
+    assert_eq!(restarted.active_character_id(), "zara_oracle");
+    assert_eq!(non_base_model_ids(&restarted)[0], "zara_oracle");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mru_edit_rename_and_delete_update_order_and_persistence() {
+    let dir = tmp_dir("mru-edit-rename-delete");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "alpha", "Alpha Sage");
+    write_test_char_dir(&chars_dir, "beta", "Beta Tinker");
+    write_test_char_dir(&chars_dir, "gamma", "Gamma Scout");
+
+    let base_ts = now_unix_ms() + 60_000;
+    let mut seed = std::collections::BTreeMap::new();
+    seed.insert("alpha".to_string(), base_ts + 10);
+    seed.insert("beta".to_string(), base_ts + 20);
+    seed.insert("gamma".to_string(), base_ts + 30);
+    super::app::save_mru_map(&chars_dir, &seed);
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    assert_eq!(non_base_model_ids(&app), vec!["gamma", "beta", "alpha"]);
+
+    // Point active directly to alpha (without touching MRU) so we test that editing alone bumps MRU.
+    let alpha_idx = app.models.iter().position(|m| m.id == "alpha").unwrap();
+    app.active_char_idx = alpha_idx;
+    app.sync_active_character();
+    assert_eq!(non_base_model_ids(&app), vec!["gamma", "beta", "alpha"]);
+
+    // Edit alpha's description on the Character sheet -> bumps alpha to #1 without disrupting editing.
+    app.switch_flow(TopFlow::Character);
+    app.activate_left_item(super::app::LeftItem::Description);
+    if let Some(Modal::Prompt(ref mut pr)) = app.modal {
+        pr.input = "Updated description for Alpha".into();
+        pr.cursor = pr.input.len();
+    }
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.dirty);
+    assert_eq!(app.loaded_char_id.as_deref(), Some("alpha"));
+    assert_eq!(app.spec.description, "Updated description for Alpha");
+    assert_eq!(non_base_model_ids(&app)[0], "alpha");
+
+    // Touch gamma so alpha is no longer #1, then rename alpha -> zephyr.
+    app.touch_character_mru("gamma");
+    assert_eq!(non_base_model_ids(&app)[0], "gamma");
+    assert_eq!(app.active_character_id(), "alpha");
+
+    app.activate_left_item(super::app::LeftItem::Id);
+    if let Some(Modal::Prompt(ref mut pr)) = app.modal {
+        pr.input = "zephyr".into();
+        pr.cursor = pr.input.len();
+    }
+    app.on_key(key(KeyCode::Enter));
+    assert!(matches!(app.modal, Some(Modal::IdChange(_))));
+    app.on_key(key(KeyCode::Char('r')));
+
+    assert_eq!(app.active_character_id(), "zephyr");
+    assert_eq!(non_base_model_ids(&app)[0], "zephyr");
+    let persisted = super::app::load_mru_map(&chars_dir);
+    assert!(
+        !persisted.contains_key("alpha"),
+        "old ID must be removed from .inkpot-mru.json on rename"
+    );
+    assert!(persisted["zephyr"] > persisted["gamma"]);
+
+    // Delete zephyr via Character Switcher -> removes zephyr from .inkpot-mru.json & falls back to gamma.
+    app.open_char_switcher_modal();
+    app.on_key(key(KeyCode::Char('d')));
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::ConfirmDeleteCharacter { id, .. }) if id == "zephyr"
+    ));
+    app.on_key(key(KeyCode::Char('y')));
+
+    let persisted_after_del = super::app::load_mru_map(&chars_dir);
+    assert!(
+        !persisted_after_del.contains_key("zephyr"),
+        "deleted ID must be removed from .inkpot-mru.json"
+    );
+    assert_eq!(app.active_character_id(), "gamma");
+    assert_eq!(non_base_model_ids(&app), vec!["gamma", "beta"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mru_preserves_active_and_ab_char_a_indices_and_bumps_on_chat_and_retake() {
+    let dir = tmp_dir("mru-indices-chat-retake");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "alpha", "Alpha Sage");
+    write_test_char_dir(&chars_dir, "beta", "Beta Tinker");
+    write_test_char_dir(&chars_dir, "gamma", "Gamma Scout");
+
+    let base_ts = now_unix_ms() + 60_000;
+    let mut seed = std::collections::BTreeMap::new();
+    seed.insert("alpha".to_string(), base_ts + 10);
+    seed.insert("beta".to_string(), base_ts + 20);
+    seed.insert("gamma".to_string(), base_ts + 30);
+    super::app::save_mru_map(&chars_dir, &seed);
+
+    let mut app = App::new(None, chars_dir.clone(), dir.clone());
+    // Set active to "beta" and A/B Lane A to "gamma".
+    app.active_char_idx = app.models.iter().position(|m| m.id == "beta").unwrap();
+    app.ab_char_a_idx = app.models.iter().position(|m| m.id == "gamma").unwrap();
+    app.sync_active_character();
+
+    // Touch "alpha" -> moves "alpha" to index 1, shifting "gamma" and "beta".
+    app.touch_character_mru("alpha");
+    assert_eq!(non_base_model_ids(&app), vec!["alpha", "gamma", "beta"]);
+    assert_eq!(
+        app.active_character_id(),
+        "beta",
+        "active_char_idx must stay pinned to beta across re-sort"
+    );
+    assert_eq!(
+        app.ab_lane_a_model().map(|m| m.id.as_str()),
+        Some("gamma"),
+        "ab_char_a_idx must stay pinned to gamma across re-sort"
+    );
+
+    // Sending a chat message on active "beta" bumps "beta" to #1 while keeping Lane A pinned to "gamma".
+    app.send_user_message("hello from beta".into());
+    assert_eq!(non_base_model_ids(&app)[0], "beta");
+    assert_eq!(app.active_character_id(), "beta");
+    assert_eq!(app.ab_lane_a_model().map(|m| m.id.as_str()), Some("gamma"));
+
+    // Bump "alpha" back above "beta", then trigger retake on "beta" -> bumps "beta" to #1 again!
+    app.touch_character_mru("alpha");
+    assert_eq!(non_base_model_ids(&app)[0], "alpha");
+    app.retake_latest();
+    assert_eq!(non_base_model_ids(&app)[0], "beta");
+    assert_eq!(app.active_character_id(), "beta");
+    assert_eq!(app.ab_lane_a_model().map(|m| m.id.as_str()), Some("gamma"));
+
+    // Touch "alpha" again, then jump_to_chat_with_active_character on "beta" -> bumps "beta" to #1!
+    app.touch_character_mru("alpha");
+    assert_eq!(non_base_model_ids(&app)[0], "alpha");
+    app.jump_to_chat_with_active_character();
+    assert_eq!(non_base_model_ids(&app)[0], "beta");
+    assert_eq!(app.active_character_id(), "beta");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mru_external_cli_modification_sorts_to_top_and_handles_malformed_file() {
+    let dir = tmp_dir("mru-external-cli");
+    let chars_dir = dir.join("characters");
+    write_test_char_dir(&chars_dir, "alpha", "Alpha Sage");
+    write_test_char_dir(&chars_dir, "beta", "Beta Tinker");
+
+    // Malformed .inkpot-mru.json falls back cleanly to empty map.
+    std::fs::write(chars_dir.join(super::app::MRU_FILENAME), "{not valid json").unwrap();
+    assert!(super::app::load_mru_map(&chars_dir).is_empty());
+
+    // Missing dir on save_mru_map is a silent no-op.
+    super::app::save_mru_map(&dir.join("does-not-exist"), &std::collections::BTreeMap::new());
+
+    // Seed .inkpot-mru.json where alpha is newer than beta.
+    let base_ts = now_unix_ms() + 10_000;
+    let mut seed = std::collections::BTreeMap::new();
+    seed.insert("alpha".to_string(), base_ts + 2_000);
+    seed.insert("beta".to_string(), base_ts + 1_000);
+    super::app::save_mru_map(&chars_dir, &seed);
+
+    let app1 = App::new(None, chars_dir.clone(), dir.clone());
+    assert_eq!(non_base_model_ids(&app1), vec!["alpha", "beta"]);
+    assert_eq!(app1.active_character_id(), "alpha");
+
+    // Simulate external CLI modification: beta/spec.json gets a newer mtime than .inkpot-mru.json's alpha!
+    set_file_mtime_ms(&chars_dir.join("beta").join("spec.json"), base_ts + 30_000);
+    let app2 = App::new(None, chars_dir.clone(), dir.clone());
+    assert_eq!(non_base_model_ids(&app2), vec!["beta", "alpha"]);
+    assert_eq!(app2.active_character_id(), "beta");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
