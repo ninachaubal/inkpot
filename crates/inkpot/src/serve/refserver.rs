@@ -48,7 +48,7 @@ use crate::safetensors::SafeTensors;
 
 const USAGE: &str = "\
 usage: inkpot serve <model.safetensors> --backend ref [--ckpt <dir>] [--port 18431] [--max-ctx 8192] [--threads 16]
-                    [--chunk 64] [--trunk auto|instruct|base] [--edit <spec.json>] [--cartridge <dir>] [--characters <dir>]
+                    [--chunk 64] [--trunk auto|instruct|base] [--experimental-use-inkling-base] [--edit <spec.json>] [--cartridge <dir>] [--characters <dir>]
                     [--model-id inkling-2-mini] [--max-lifetime <s>] [--pidfile <f>]
                     [--record <dir>] [--sampler f32|exact] [--keepalive <s>]
   OpenAI-compatible chat endpoint on 127.0.0.1:<port> (never another address), answering from the
@@ -57,7 +57,9 @@ usage: inkpot serve <model.safetensors> --backend ref [--ckpt <dir>] [--port 184
   wait in arrival order. A greedy request generates the ids `inkpot ref --ids <prompt ids> --generate N
   --threads T --chunk C` generates. --ckpt: tokenizer.json, config.json, and (for Instruct)
   chat_template.jinja (default: the model's directory). --trunk: auto|instruct|base (default auto:
-  instruct if chat_template.jinja is present, base otherwise). --max-ctx: positions a request may hold (prompt + generated; a prompt of that
+  instruct if chat_template.jinja is present, base otherwise). --experimental-use-inkling-base: opt in
+  to experimental Inkling-2-Mini-Base (raw Base trunk) support (required for --trunk base or
+  auto-detected Base checkpoints). --max-ctx: positions a request may hold (prompt + generated; a prompt of that
   many tokens is a 400). --threads: the reference's thread pool. --chunk: positions a prefill chunk takes
   (ref's default 64; no chunk size changes a bit). --edit: weight edit spec (replacement tensors, gate-row
   deletions, a pass count; reference/edit.rs), applied at load in private memory; /health names it.
@@ -94,6 +96,7 @@ pub struct Args {
     pub threads: usize,
     pub chunk: usize,
     pub trunk: String,
+    pub experimental_base: bool,
     pub edit: Option<PathBuf>,
     pub cartridge: Option<PathBuf>,
     pub characters: Option<PathBuf>,
@@ -125,7 +128,16 @@ impl Args {
 
 /// The command line (without `serve`) → Args, or why not. `--backend ref` must be there.
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
-    let mut f = Flags::parse(args, &["no-reuse", "exact-resume", "no-pack", "one-row-steps"])?;
+    let mut f = Flags::parse(
+        args,
+        &[
+            "no-reuse",
+            "exact-resume",
+            "no-pack",
+            "one-row-steps",
+            "experimental-use-inkling-base",
+        ],
+    )?;
     match f.take("backend").as_deref() {
         Some("ref") => {}
         Some("metal") | None => return Err("serve's Metal backend needs macOS; on Linux: inkpot serve <model.safetensors> --backend ref …".into()),
@@ -156,6 +168,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         threads: f.num("threads")?.unwrap_or(16),
         chunk: f.num("chunk")?.unwrap_or(64),
         trunk: f.take("trunk").unwrap_or_else(|| "auto".into()),
+        experimental_base: f.switch("experimental-use-inkling-base"),
         edit: f.take("edit").map(PathBuf::from),
         cartridge: f.take("cartridge").map(PathBuf::from),
         characters: f.take("characters").map(PathBuf::from),
@@ -176,6 +189,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     };
     f.done()?;
     Trunk::validate_flag(&a.trunk)?;
+    if a.trunk.trim().eq_ignore_ascii_case("base") {
+        super::require_experimental_base(Trunk::Base, a.experimental_base)?;
+    }
     if a.port < 1024 || a.max_ctx < 16 || a.chunk == 0 || a.threads == 0 {
         return Err("--port must be at least 1024, --max-ctx at least 16, --chunk and --threads at least 1".into());
     }
@@ -1390,6 +1406,7 @@ fn shared(
 pub fn start_ephemeral(mut a: Args) -> Result<std::net::SocketAddr, String> {
     a.quiet = true;
     let trunk = Trunk::resolve(&a.trunk, &a.ckpt)?;
+    super::require_experimental_base(trunk, a.experimental_base)?;
     super::warn_if_base_trunk_quiet(trunk, a.quiet);
     let tok = Tokenizer::load(&a.ckpt.join("tokenizer.json"))?;
     let tpl = match trunk {
@@ -1405,6 +1422,7 @@ pub(crate) fn start_ephemeral_with(
     tpl: Option<ChatTemplate>,
     trunk: Trunk,
 ) -> Result<std::net::SocketAddr, String> {
+    super::require_experimental_base(trunk, a.experimental_base)?;
     let _ = rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global();
     a.quiet = true;
     let cfg = TextConfig::load(&a.ckpt.join("config.json"))?;
@@ -1437,6 +1455,7 @@ pub fn run(a: Args) -> Result<bool, String> {
     }
     let t_text = Instant::now();
     let trunk = Trunk::resolve(&a.trunk, &a.ckpt)?;
+    super::require_experimental_base(trunk, a.experimental_base)?;
     super::warn_if_base_trunk_quiet(trunk, a.quiet);
     let tok = Tokenizer::load(&a.ckpt.join("tokenizer.json"))?;
     let tpl = match trunk {
@@ -1562,6 +1581,7 @@ mod tests {
                 threads: 1,
                 chunk,
                 trunk: "instruct".into(),
+                experimental_base: false,
                 edit: None,
                 cartridge: None,
                 characters: None,
@@ -1826,6 +1846,7 @@ mod tests {
             threads: 1,
             chunk: 16,
             trunk: "instruct".into(),
+            experimental_base: false,
             edit: None,
             cartridge: None,
             characters: Some(chars_root.clone()),
@@ -1968,6 +1989,7 @@ mod tests {
             threads: 1,
             chunk: 16,
             trunk: "instruct".into(),
+            experimental_base: false,
             edit: None,
             cartridge: Some(maren_dir.clone()),
             characters: None,
@@ -2049,6 +2071,7 @@ mod tests {
             threads: 1,
             chunk: 16,
             trunk: "instruct".into(),
+            experimental_base: false,
             edit: None,
             cartridge: None,
             characters: Some(chars_root.clone()),
@@ -2212,6 +2235,7 @@ mod tests {
             threads: 1,
             chunk: 16,
             trunk: "auto".into(),
+            experimental_base: true,
             edit: None,
             cartridge: None,
             characters: None,
@@ -2304,6 +2328,7 @@ mod tests {
             threads: 1,
             chunk: 16,
             trunk: "base".into(),
+            experimental_base: true,
             edit: None,
             cartridge: None,
             characters: None,
@@ -2358,6 +2383,7 @@ mod tests {
             threads: 1,
             chunk: 16,
             trunk: "auto".into(),
+            experimental_base: true,
             edit: None,
             cartridge: None,
             characters: None,
@@ -2520,6 +2546,7 @@ mod tests {
             threads: 1,
             chunk: 16,
             trunk: "instruct".into(),
+            experimental_base: false,
             edit: None,
             cartridge: None,
             characters: Some(chars_root.clone()),

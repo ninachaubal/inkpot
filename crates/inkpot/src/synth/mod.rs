@@ -30,13 +30,17 @@ const DEFAULT_BASE_BASIS_CANDIDATES: [&str; 2] = [
 const SYNTH_USAGE: &str = "\
 usage:
   inkpot synth (--spec <spec.json> | --import-card-v2 <card.json|card.png>) --out <char_dir>
-               [--trunk instruct|base] [--basis <inkpot-basis-v1.safetensors>]
-               [--uce-dir <uce-gemma-dir>]
+               [--basis <inkpot-basis-v1.safetensors>] [--uce-dir <uce-gemma-dir>]
                [--harvest <model.safetensors> [--config <config.json>] [--threads 12]]
                [--json <report.json>]
-  inkpot synth --build-basis --model <model.safetensors> [--trunk instruct|base]
+               [--experimental-use-inkling-base [--trunk instruct|base]]
+  inkpot synth --build-basis --model <model.safetensors>
                [--base-model <base.safetensors>] [--uce-dir <uce-gemma-dir>]
                [--out <basis.safetensors>] [--threads 12] [--streams-cache <dir>]
+               [--experimental-use-inkling-base [--trunk instruct|base]]
+
+  Note: Inkling-2-Mini-Base (--trunk base or spec target_trunk=\"base\") is experimental and
+  requires --experimental-use-inkling-base.
 ";
 
 fn search_basis_candidates_with(
@@ -215,12 +219,40 @@ pub fn synthesize_in_process(spec_path: &Path, out_dir: &Path) -> Result<Option<
     )))
 }
 
-pub fn cli(args: &[String]) -> Result<bool, String> {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        print!("{SYNTH_USAGE}");
-        return Ok(true);
-    }
+#[derive(Clone, Debug)]
+pub struct SynthArgs {
+    pub spec: Option<PathBuf>,
+    pub import_card: Option<PathBuf>,
+    pub out: PathBuf,
+    pub basis: Option<PathBuf>,
+    pub uce_dir: Option<PathBuf>,
+    pub harvest_model: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub json_out: Option<PathBuf>,
+    pub trunk: Option<String>,
+    pub experimental_base: bool,
+    pub threads: usize,
+}
 
+#[derive(Clone, Debug)]
+pub struct BuildBasisArgs {
+    pub model: PathBuf,
+    pub base_model: Option<PathBuf>,
+    pub uce_dir: Option<PathBuf>,
+    pub out: PathBuf,
+    pub streams_cache: Option<PathBuf>,
+    pub trunk: String,
+    pub experimental_base: bool,
+    pub threads: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum SynthCommand {
+    Synth(SynthArgs),
+    BuildBasis(BuildBasisArgs),
+}
+
+pub fn parse_args(args: &[String]) -> Result<SynthCommand, String> {
     let mut build_basis = false;
     let mut spec_path: Option<PathBuf> = None;
     let mut import_card: Option<PathBuf> = None;
@@ -234,6 +266,7 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
     let mut streams_cache: Option<PathBuf> = None;
     let mut json_out: Option<PathBuf> = None;
     let mut trunk: Option<String> = None;
+    let mut experimental_base = false;
     let mut threads: usize = 12;
 
     let mut it = args.iter();
@@ -245,6 +278,7 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         };
         match a.as_str() {
             "--build-basis" => build_basis = true,
+            "--experimental-use-inkling-base" => experimental_base = true,
             "--spec" => spec_path = Some(PathBuf::from(next_val("--spec", &mut it)?)),
             "--import-card-v2" => {
                 import_card = Some(PathBuf::from(next_val("--import-card-v2", &mut it)?))
@@ -285,7 +319,10 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
     if build_basis {
         let build_trunk = trunk.unwrap_or_else(|| "instruct".into());
         if build_trunk == "base" {
-            eprintln!("{}", crate::serve::BASE_TRUNK_EXPERIMENTAL_NOTICE);
+            crate::serve::require_experimental_base(
+                crate::serve::Trunk::Base,
+                experimental_base,
+            )?;
         }
         let mpath = model_path
             .or(harvest_model)
@@ -297,25 +334,74 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
                 PathBuf::from("artifacts/inkpot-basis-v1.safetensors")
             }
         });
-        let bytes = build_basis_bank(
-            &mpath,
-            base_model.as_deref(),
-            uce_dir.as_deref(),
-            &out,
+        return Ok(SynthCommand::BuildBasis(BuildBasisArgs {
+            model: mpath,
+            base_model,
+            uce_dir,
+            out,
+            streams_cache,
+            trunk: build_trunk,
+            experimental_base,
             threads,
-            streams_cache.as_deref(),
-            &build_trunk,
-        )?;
-        println!(
-            "inkpot synth: built {build_trunk} basis bank {} ({:.2} MB)",
-            out.display(),
-            bytes as f64 / (1024.0 * 1024.0)
-        );
-        return Ok(true);
+        }));
     }
 
+    if trunk.as_deref() == Some("base") {
+        crate::serve::require_experimental_base(crate::serve::Trunk::Base, experimental_base)?;
+    }
     let out_dir = out_path.ok_or("synth needs --out <char_dir>")?;
-    let mut spec = match (spec_path.as_deref(), import_card.as_deref()) {
+    match (spec_path.as_deref(), import_card.as_deref()) {
+        (Some(_), None) | (None, Some(_)) => {}
+        (Some(_), Some(_)) => {
+            return Err("synth: pass either --spec or --import-card-v2, not both".into());
+        }
+        (None, None) => {
+            return Err("synth needs --spec <spec.json> or --import-card-v2 <card.json>".into());
+        }
+    }
+    Ok(SynthCommand::Synth(SynthArgs {
+        spec: spec_path,
+        import_card,
+        out: out_dir,
+        basis: basis_path,
+        uce_dir,
+        harvest_model,
+        config: config_path,
+        json_out,
+        trunk,
+        experimental_base,
+        threads,
+    }))
+}
+
+pub fn run_build_basis(a: &BuildBasisArgs) -> Result<bool, String> {
+    if a.trunk == "base" {
+        crate::serve::require_experimental_base(crate::serve::Trunk::Base, a.experimental_base)?;
+        eprintln!("{}", crate::serve::BASE_TRUNK_EXPERIMENTAL_NOTICE);
+    }
+    let bytes = build_basis_bank(
+        &a.model,
+        a.base_model.as_deref(),
+        a.uce_dir.as_deref(),
+        &a.out,
+        a.threads,
+        a.streams_cache.as_deref(),
+        &a.trunk,
+    )?;
+    println!(
+        "inkpot synth: built {} basis bank {} ({:.2} MB)",
+        a.trunk,
+        a.out.display(),
+        bytes as f64 / (1024.0 * 1024.0)
+    );
+    Ok(true)
+}
+
+pub fn run_synth(a: &SynthArgs) -> Result<bool, String> {
+    if a.trunk.as_deref() == Some("base") {
+        crate::serve::require_experimental_base(crate::serve::Trunk::Base, a.experimental_base)?;
+    }
+    let mut spec = match (a.spec.as_deref(), a.import_card.as_deref()) {
         (Some(sp), None) => SynthSpec::load(sp)?,
         (None, Some(cp)) => SynthSpec::import_card_v2(cp)?,
         (Some(_), Some(_)) => {
@@ -325,14 +411,17 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
             return Err("synth needs --spec <spec.json> or --import-card-v2 <card.json>".into());
         }
     };
-    if let Some(ref forced_trunk) = trunk {
+    if let Some(ref forced_trunk) = a.trunk {
         spec.target_trunk = forced_trunk.clone();
     }
     if spec.target_trunk == "base" {
+        crate::serve::require_experimental_base(crate::serve::Trunk::Base, a.experimental_base)?;
         eprintln!("{}", crate::serve::BASE_TRUNK_EXPERIMENTAL_NOTICE);
     }
 
-    let bpath = basis_path
+    let bpath = a
+        .basis
+        .clone()
         .or_else(|| find_basis_for_trunk(&spec.target_trunk))
         .ok_or("synth: no --basis provided and no matching basis bank found")?;
     let basis_label = bpath
@@ -341,13 +430,13 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         .map(str::to_string)
         .unwrap_or_else(|| bpath.display().to_string());
 
-    let cfg = match config_path.as_deref() {
+    let cfg = match a.config.as_deref() {
         Some(p) => crate::reference::config::TextConfig::load(p)?,
         None => default_text_config(),
     };
     let basis = BasisBank::load(&bpath, &cfg)?;
 
-    let uce_loaded = match uce_dir.or_else(resolve_default_uce_dir) {
+    let uce_loaded = match a.uce_dir.clone().or_else(resolve_default_uce_dir) {
         Some(d) => Some(UceGemma::load(&d)?),
         None => None,
     };
@@ -356,10 +445,10 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         &spec,
         &basis,
         uce_loaded.as_ref(),
-        harvest_model.as_deref(),
-        config_path.as_deref(),
-        threads,
-        &out_dir,
+        a.harvest_model.as_deref(),
+        a.config.as_deref(),
+        a.threads,
+        &a.out,
     )?;
 
     let summary = json!({
@@ -379,11 +468,11 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         "uce_tags": rep.uce_tags,
     });
 
-    if let Some(jp) = json_out {
+    if let Some(ref jp) = a.json_out {
         if let Some(parent) = jp.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        std::fs::write(&jp, serde_json::to_string_pretty(&summary).unwrap() + "\n")
+        std::fs::write(jp, serde_json::to_string_pretty(&summary).unwrap() + "\n")
             .map_err(|e| format!("{}: {e}", jp.display()))?;
     }
 
@@ -400,6 +489,17 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         rep.active_knobs.join(","),
     );
     Ok(true)
+}
+
+pub fn cli(args: &[String]) -> Result<bool, String> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{SYNTH_USAGE}");
+        return Ok(true);
+    }
+    match parse_args(args)? {
+        SynthCommand::BuildBasis(a) => run_build_basis(&a),
+        SynthCommand::Synth(a) => run_synth(&a),
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +594,7 @@ mod tests {
         let args: Vec<String> = [
             "--spec",
             spec_path.to_str().unwrap(),
+            "--experimental-use-inkling-base",
             "--trunk",
             "base",
             "--out",

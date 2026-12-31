@@ -55,12 +55,13 @@ usage: inkpot serve <model.safetensors> [--ckpt <dir>] [--port 18431] [--max-ctx
                     [--pidfile <f>] [--record <dir>] [--abort-under 15] [--start-min 50] [--no-pack] [--sampler f32|exact]
                     [--spec auto|off] [--no-spec] [--mtp <mtp.safetensors>]
                     [--slots 1] [--batch <slots>] [--mix-chunk 256] [--prefill-share 0.5] [--one-row-steps]
-                    [--default-effort max] [--trunk auto|instruct|base]
+                    [--default-effort max] [--trunk auto|instruct|base] [--experimental-use-inkling-base]
                     [--edit <spec.json>] [--cartridge <dir>] [--characters <dir>]
   An OpenAI-compatible chat endpoint on 127.0.0.1:<port> (never another address):
   POST /v1/chat/completions, GET /v1/models, GET /health, POST /v1/characters/reload.
   --ckpt: the directory with tokenizer.json, config.json, and (for Instruct) chat_template.jinja (default: the model's).
   --trunk auto|instruct|base: model trunk mode (default auto: instruct if chat_template.jinja exists, base otherwise).
+  --experimental-use-inkling-base: opt in to experimental Inkling-2-Mini-Base (raw Base trunk) support (required for --trunk base or auto-detected Base checkpoints).
   --max-ctx: positions the session holds (prompt + generated; default auto-scales with physical RAM:
   16384 on <20 GiB, 32768 on >=20 GiB, 65536 on >=28 GiB, 131072 on >=48 GiB, fallback 8192). --chunk: positions a batched prefill chunk takes
   (default 512; its arena is about 0.58 MB a position). --kv half|f32: what the KV cache stores (half: half the
@@ -130,6 +131,8 @@ pub struct Args {
     pub default_effort: DefaultEffort,
     /// Native trunk mode (`"auto"` | `"instruct"` | `"base"`).
     pub trunk: String,
+    /// Explicit opt-in flag (`--experimental-use-inkling-base`) for experimental Base trunk support.
+    pub experimental_base: bool,
     /// A1: replacement tensors from this spec (--edit, gpu/edit.rs).
     pub edit: Option<PathBuf>,
     /// P1: single character cartridge (--cartridge) and/or multi-character root directory (--characters).
@@ -157,7 +160,17 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         print!("{USAGE}");
         return Ok(true);
     }
-    let mut f = Flags::parse(args, &["no-reuse", "exact-resume", "no-pack", "one-row-steps", "no-spec"])?;
+    let mut f = Flags::parse(
+        args,
+        &[
+            "no-reuse",
+            "exact-resume",
+            "no-pack",
+            "one-row-steps",
+            "no-spec",
+            "experimental-use-inkling-base",
+        ],
+    )?;
     let model = match f.positional.as_slice() {
         [p] => PathBuf::from(p),
         _ => return Err(format!("serve takes one safetensors file\n{USAGE}")),
@@ -190,6 +203,7 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
         one_row_steps: f.switch("one-row-steps"),
         default_effort: DefaultEffort::parse(f.take("default-effort").as_deref().unwrap_or("max"))?,
         trunk: f.take("trunk").unwrap_or_else(|| "auto".into()),
+        experimental_base: f.switch("experimental-use-inkling-base"),
         edit: f.take("edit").map(PathBuf::from),
         cartridge: f.take("cartridge").map(PathBuf::from),
         characters: f.take("characters").map(PathBuf::from),
@@ -216,6 +230,9 @@ pub fn cli(args: &[String]) -> Result<bool, String> {
     a.batch = f.num("batch")?.unwrap_or(a.slots);
     f.done()?;
     Trunk::validate_flag(&a.trunk)?;
+    if a.trunk.trim().eq_ignore_ascii_case("base") {
+        super::require_experimental_base(Trunk::Base, a.experimental_base)?;
+    }
     if a.no_pack && a.pack.is_some() {
         return Err("--pack and --no-pack together".into());
     }
@@ -2344,6 +2361,7 @@ pub fn start_ephemeral(mut a: Args) -> Result<std::net::SocketAddr, String> {
     }
     a.quiet = true;
     let trunk = Trunk::resolve(&a.trunk, &a.ckpt)?;
+    super::require_experimental_base(trunk, a.experimental_base)?;
     super::warn_if_base_trunk_quiet(trunk, a.quiet);
     let tok = Tokenizer::load(&a.ckpt.join("tokenizer.json"))?;
     let tpl = match trunk {
@@ -2440,6 +2458,7 @@ pub fn run(a: Args) -> Result<bool, String> {
     }
     let t_text = Instant::now();
     let trunk = Trunk::resolve(&a.trunk, &a.ckpt)?;
+    super::require_experimental_base(trunk, a.experimental_base)?;
     super::warn_if_base_trunk_quiet(trunk, a.quiet);
     let tok = Tokenizer::load(&a.ckpt.join("tokenizer.json"))?;
     let tpl = match trunk {

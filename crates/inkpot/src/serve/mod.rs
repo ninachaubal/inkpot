@@ -60,6 +60,19 @@ impl Trunk {
     }
 }
 
+/// Error returned when Inkling-2-Mini-Base is requested or auto-detected without
+/// `--experimental-use-inkling-base`.
+pub const EXPERIMENTAL_BASE_REQUIRED_ERR: &str =
+    "Inkling-2-Mini-Base support is experimental; pass --experimental-use-inkling-base to enable it, or use thinkingmachines/Inkling-2-Mini (Instruct).";
+
+/// Enforce explicit opt-in (`--experimental-use-inkling-base`) whenever `trunk == Trunk::Base`.
+pub fn require_experimental_base(trunk: Trunk, allow_base: bool) -> Result<(), String> {
+    if trunk == Trunk::Base && !allow_base {
+        return Err(EXPERIMENTAL_BASE_REQUIRED_ERR.into());
+    }
+    Ok(())
+}
+
 /// Standard stderr notice emitted whenever the experimental Base trunk is active.
 pub const BASE_TRUNK_EXPERIMENTAL_NOTICE: &str =
     "[inkpot] Note: Base trunk uses the experimental 0-step turn_stem (Instruct is the recommended default).";
@@ -83,7 +96,7 @@ pub fn load_instruct_template(ckpt_dir: &Path) -> Result<template::ChatTemplate,
     let tpl_path = ckpt_dir.join("chat_template.jinja");
     if !tpl_path.is_file() {
         return Err(format!(
-            "--trunk instruct requires chat_template.jinja (not found in {}); this looks like Inkling-2-Mini-Base — use --trunk auto or --trunk base",
+            "--trunk instruct requires chat_template.jinja (not found in {}); this looks like Inkling-2-Mini-Base — pass --experimental-use-inkling-base (with --trunk auto or --trunk base) to enable experimental Base support",
             ckpt_dir.display()
         ));
     }

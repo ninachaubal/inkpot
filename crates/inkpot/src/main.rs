@@ -4,17 +4,19 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage:
   inkpot synth (--spec <spec.json> | --import-card-v2 <card.json|card.png>) --out <char_dir>
-               [--trunk instruct|base] [--basis <inkpot-basis-v1.safetensors>]
-               [--uce-dir <uce-gemma-dir>] [--harvest <model.safetensors> [--threads 12]]
+               [--basis <inkpot-basis-v1.safetensors>] [--uce-dir <uce-gemma-dir>]
+               [--harvest <model.safetensors> [--threads 12]]
+               [--experimental-use-inkling-base [--trunk instruct|base]]
       0-step character cartridge & 3+1 2D XY live pad synthesizer (pure Rust + optional uce-gemma).
 
   inkpot studio [<model.safetensors>] [--characters <dir>] [--workspace <dir>] [--allow-bash]
                 [--agent-workspace-tools]
-                [--server http://127.0.0.1:18431] [--trunk auto|instruct|base]
+                [--server http://127.0.0.1:18431]
                 [--agent-server http://127.0.0.1:18432] [--agent-model inkling-2-mini]
                 [--ckpt <dir>] [--pack <f>|--no-pack] [--kv half|f32] [--max-ctx <auto>]
                 [--default-effort low|minimal|medium|high|max|<0..1>]
                 [--backend metal|ref] [--threads 12] [--dump-screens <out_dir>]
+                [--experimental-use-inkling-base [--trunk auto|instruct|base]]
       interactive ratatui character studio (Chat <-> Character, 3+1 2D XY pads, Inkblot ^W, A/B Split).
 
   inkpot serve <file.safetensors> [options]   (see `inkpot serve --help` and docs/SERVE.md)
