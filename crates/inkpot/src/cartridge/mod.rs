@@ -1488,6 +1488,16 @@ impl Registry {
         characters_root: Option<&Path>,
         cfg: &TextConfig,
     ) -> Result<Registry, String> {
+        Self::load_quiet(base_model_id, single_cartridge, characters_root, cfg, false)
+    }
+
+    pub fn load_quiet(
+        base_model_id: impl Into<String>,
+        single_cartridge: Option<&Path>,
+        characters_root: Option<&Path>,
+        cfg: &TextConfig,
+        quiet: bool,
+    ) -> Result<Registry, String> {
         let mut reg = Registry::empty(base_model_id);
         let mut seen = BTreeSet::new();
         if let Some(p) = single_cartridge {
@@ -1518,7 +1528,9 @@ impl Registry {
             entries.sort();
             for p in entries {
                 if !is_cartridge_dir(&p) {
-                    eprintln!("serve: skipping non-cartridge directory {}", p.display());
+                    if !quiet && !crate::is_tui_stderr_suppressed() {
+                        eprintln!("serve: skipping non-cartridge directory {}", p.display());
+                    }
                     continue;
                 }
                 let c = Cartridge::load(&p, cfg)?;
@@ -1565,6 +1577,15 @@ impl Registry {
 
     /// Emit one clear warning per loaded cartridge whose `target_trunk` does not match `server_trunk`.
     pub fn warn_trunk_mismatches(&self, server_trunk: &str) {
+        self.warn_trunk_mismatches_quiet(server_trunk, false);
+    }
+
+    /// Emit one clear warning per loaded cartridge whose `target_trunk` does not match `server_trunk`,
+    /// suppressed when `quiet` is `true` or `inkpot studio`'s TUI owns the terminal.
+    pub fn warn_trunk_mismatches_quiet(&self, server_trunk: &str, quiet: bool) {
+        if quiet || crate::is_tui_stderr_suppressed() {
+            return;
+        }
         let srv = match server_trunk.trim().to_ascii_lowercase().as_str() {
             "base" => "base",
             _ => "instruct",

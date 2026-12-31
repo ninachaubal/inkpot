@@ -32,3 +32,21 @@ pub mod studio;
 pub mod synth;
 pub mod sys;
 pub mod wrap;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static TUI_STDERR_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Mark whether `inkpot studio`'s interactive alternate-screen TUI currently owns the terminal.
+/// While `true`, background/runtime diagnostic prints (`eprintln!` / `println!`) across
+/// `cartridge`, `serve`, `synth`, and `export` are suppressed so raw newlines never scroll
+/// or corrupt the ratatui framebuffer.
+pub(crate) fn set_tui_stderr_suppressed(suppressed: bool) {
+    TUI_STDERR_SUPPRESSED.store(suppressed, Ordering::Relaxed);
+}
+
+/// Returns `true` while `inkpot studio`'s alternate-screen TUI is active.
+#[inline]
+pub(crate) fn is_tui_stderr_suppressed() -> bool {
+    TUI_STDERR_SUPPRESSED.load(Ordering::Relaxed)
+}

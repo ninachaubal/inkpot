@@ -347,12 +347,16 @@ impl TerminalGuard {
     fn enter() -> io::Result<TerminalGuard> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(
+        if let Err(e) = execute!(
             stdout,
             EnterAlternateScreen,
             EnableMouseCapture,
             EnableBracketedPaste
-        )?;
+        ) {
+            let _ = disable_raw_mode();
+            return Err(e);
+        }
+        crate::set_tui_stderr_suppressed(true);
         Ok(TerminalGuard)
     }
 }
@@ -366,6 +370,7 @@ impl Drop for TerminalGuard {
             DisableMouseCapture,
             DisableBracketedPaste
         );
+        crate::set_tui_stderr_suppressed(false);
     }
 }
 

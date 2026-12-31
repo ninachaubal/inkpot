@@ -66,7 +66,13 @@ pub const BASE_TRUNK_EXPERIMENTAL_NOTICE: &str =
 
 /// Emit the experimental notice on stderr when `trunk == Trunk::Base`.
 pub fn warn_if_base_trunk(trunk: Trunk) {
-    if trunk == Trunk::Base {
+    warn_if_base_trunk_quiet(trunk, false);
+}
+
+/// Emit the experimental notice on stderr when `trunk == Trunk::Base`, suppressed when `quiet`
+/// is `true` or `inkpot studio`'s TUI owns the terminal.
+pub fn warn_if_base_trunk_quiet(trunk: Trunk, quiet: bool) {
+    if !quiet && !crate::is_tui_stderr_suppressed() && trunk == Trunk::Base {
         eprintln!("{BASE_TRUNK_EXPERIMENTAL_NOTICE}");
     }
 }

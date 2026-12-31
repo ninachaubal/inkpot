@@ -506,6 +506,13 @@ struct Shared {
     started: u64,
 }
 
+impl Shared {
+    #[inline]
+    fn quiet(&self) -> bool {
+        self.args.quiet || crate::is_tui_stderr_suppressed()
+    }
+}
+
 const MAX_CONNS: usize = 64;
 
 struct ConnGuard(Arc<Shared>);
@@ -780,7 +787,7 @@ fn pieces(t: &Tokenizer, ids: &[u32]) -> Value {
 fn end(sh: &Shared, job: &Job, res: Result<Outcome, GenError>, wall: Duration) {
     match res {
         Ok(o) => {
-            if !sh.args.quiet {
+            if !sh.quiet() {
                 eprintln!(
                     "serve: {} prompt {}, effort {}, generated {}, {}; prefill {} tok/s ({} chunks of {}), decode {} tok/s; {:.2} s",
                     job.id,
@@ -813,12 +820,12 @@ fn end(sh: &Shared, job: &Job, res: Result<Outcome, GenError>, wall: Duration) {
             let _ = job.tx.send(Ev::Done { finish: o.finish, usage: o.usage, timings: o.timings });
         }
         Err(GenError::Cancelled) => {
-            if !sh.args.quiet {
+            if !sh.quiet() {
                 eprintln!("serve: {} cancelled (client gone)", job.id);
             }
         }
         Err(GenError::Engine(e)) => {
-            if !sh.args.quiet {
+            if !sh.quiet() {
                 eprintln!("serve: {} failed: {e}", job.id);
             }
             let _ = job.tx.send(Ev::Error(ApiError::new(500, "server_error", e)));
@@ -889,7 +896,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
         s.edit = edit.as_ref().map(|e| edit_block(e, &st, &first_rf.as_ref().unwrap().w.edit_log));
     }
     if let Some(e) = &edit {
-        if !sh.args.quiet {
+        if !sh.quiet() {
             eprintln!("serve: --edit {}: {} ({}): {}", e.spec.display(), e.label, e.kind, serde_json::to_string(&first_rf.as_ref().unwrap().w.edit_log).unwrap());
         }
     }
@@ -909,18 +916,20 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
         while let Ok(msg) = rx.recv() {
             match msg {
                 WorkerMsg::Reload(reply) => {
-                    let res = crate::cartridge::Registry::load(
+                    let quiet = sh.quiet();
+                    let res = crate::cartridge::Registry::load_quiet(
                         &sh.model_id,
                         sh.args.cartridge.as_deref(),
                         sh.args.characters.as_deref(),
                         &cfg,
+                        quiet,
                     )
                     .map(|new_reg| {
-                        new_reg.warn_trunk_mismatches(sh.trunk.as_str());
+                        new_reg.warn_trunk_mismatches_quiet(sh.trunk.as_str(), quiet);
                         let order = new_reg.order.clone();
                         let count = order.len();
                         *sh.reg.write().unwrap() = Arc::new(new_reg);
-                        if !sh.args.quiet {
+                        if !quiet {
                             eprintln!("serve: reloaded {count} character(s): {order:?}");
                         }
                         json!({
@@ -940,7 +949,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
                 WorkerMsg::Chat(job) => {
                     sh.queued.fetch_sub(1, Ordering::Relaxed);
                     if job.cancel.load(Ordering::Relaxed) {
-                        if !sh.args.quiet {
+                        if !sh.quiet() {
                             eprintln!("serve: {} cancelled while queued", job.id);
                         }
                         continue;
@@ -1309,7 +1318,7 @@ fn handle(sh: Arc<Shared>, jobs: Sender<WorkerMsg>, mut s: TcpStream) {
         _ => http::respond_json(&mut s, 404, &ApiError::new(404, "invalid_request_error", format!("no route {} {}", req.method, req.path)).body()),
     };
     if let Err(e) = r {
-        if !sh.args.quiet {
+        if !sh.quiet() {
             eprintln!("serve: writing to the client: {e}");
         }
     }
@@ -1333,7 +1342,11 @@ fn start(listener: TcpListener, sh: Arc<Shared>) -> Result<(), String> {
                     let (sh, jtx) = (sh.clone(), jtx.clone());
                     std::thread::spawn(move || handle(sh, jtx, s));
                 }
-                Err(e) => eprintln!("serve: accept: {e}"),
+                Err(e) => {
+                    if !sh.quiet() {
+                        eprintln!("serve: accept: {e}");
+                    }
+                }
             }
         }
     });
@@ -1374,9 +1387,10 @@ fn shared(
 }
 
 /// Start the CPU reference server in-process on an ephemeral `127.0.0.1:0` port (for `inkpot studio`).
-pub fn start_ephemeral(a: Args) -> Result<std::net::SocketAddr, String> {
+pub fn start_ephemeral(mut a: Args) -> Result<std::net::SocketAddr, String> {
+    a.quiet = true;
     let trunk = Trunk::resolve(&a.trunk, &a.ckpt)?;
-    super::warn_if_base_trunk(trunk);
+    super::warn_if_base_trunk_quiet(trunk, a.quiet);
     let tok = Tokenizer::load(&a.ckpt.join("tokenizer.json"))?;
     let tpl = match trunk {
         Trunk::Instruct => Some(super::load_instruct_template(&a.ckpt)?),
@@ -1395,8 +1409,8 @@ pub(crate) fn start_ephemeral_with(
     a.quiet = true;
     let cfg = TextConfig::load(&a.ckpt.join("config.json"))?;
     let model_id = a.resolved_model_id(trunk);
-    let reg = crate::cartridge::Registry::load(&model_id, a.cartridge.as_deref(), a.characters.as_deref(), &cfg)?;
-    reg.warn_trunk_mismatches(trunk.as_str());
+    let reg = crate::cartridge::Registry::load_quiet(&model_id, a.cartridge.as_deref(), a.characters.as_deref(), &cfg, a.quiet)?;
+    reg.warn_trunk_mismatches_quiet(trunk.as_str(), a.quiet);
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("127.0.0.1:0: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     a.port = addr.port();
@@ -1409,9 +1423,12 @@ pub fn run(a: Args) -> Result<bool, String> {
     rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global().map_err(|e| e.to_string())?;
     if let Some(limit) = a.max_lifetime {
         let pf = a.pidfile.clone();
+        let quiet = a.quiet;
         std::thread::spawn(move || {
             std::thread::sleep(limit);
-            eprintln!("serve: --max-lifetime {:.0} s reached: exiting", limit.as_secs_f64());
+            if !quiet && !crate::is_tui_stderr_suppressed() {
+                eprintln!("serve: --max-lifetime {:.0} s reached: exiting", limit.as_secs_f64());
+            }
             if let Some(p) = &pf {
                 let _ = std::fs::remove_file(p);
             }
@@ -1420,7 +1437,7 @@ pub fn run(a: Args) -> Result<bool, String> {
     }
     let t_text = Instant::now();
     let trunk = Trunk::resolve(&a.trunk, &a.ckpt)?;
-    super::warn_if_base_trunk(trunk);
+    super::warn_if_base_trunk_quiet(trunk, a.quiet);
     let tok = Tokenizer::load(&a.ckpt.join("tokenizer.json"))?;
     let tpl = match trunk {
         Trunk::Instruct => Some(super::load_instruct_template(&a.ckpt)?),
@@ -1428,9 +1445,9 @@ pub fn run(a: Args) -> Result<bool, String> {
     };
     let cfg = TextConfig::load(&a.ckpt.join("config.json"))?;
     let model_id = a.resolved_model_id(trunk);
-    let reg = crate::cartridge::Registry::load(&model_id, a.cartridge.as_deref(), a.characters.as_deref(), &cfg)?;
-    reg.warn_trunk_mismatches(trunk.as_str());
-    if !reg.is_empty() {
+    let reg = crate::cartridge::Registry::load_quiet(&model_id, a.cartridge.as_deref(), a.characters.as_deref(), &cfg, a.quiet)?;
+    reg.warn_trunk_mismatches_quiet(trunk.as_str(), a.quiet);
+    if !reg.is_empty() && !a.quiet && !crate::is_tui_stderr_suppressed() {
         eprintln!("serve: loaded {} character(s): {:?}", reg.order.len(), reg.order);
     }
     let text_load_s = t_text.elapsed().as_secs_f64();
@@ -1439,9 +1456,11 @@ pub fn run(a: Args) -> Result<bool, String> {
         std::fs::write(p, format!("{}\n", std::process::id())).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     let sh = shared(a, tok, tpl, trunk, reg)?;
-    eprintln!("serve: listening on 127.0.0.1:{} (backend ref, trunk {}; loading {})", sh.args.port, trunk.as_str(), sh.args.model.display());
+    if !sh.quiet() {
+        eprintln!("serve: listening on 127.0.0.1:{} (backend ref, trunk {}; loading {})", sh.args.port, trunk.as_str(), sh.args.model.display());
+    }
     start(listener, sh.clone())?;
-    {
+    if !sh.quiet() {
         let s = sh.status.lock().unwrap();
         let a = &sh.args;
         eprintln!(

@@ -818,6 +818,13 @@ struct Shared {
     started: u64,
 }
 
+impl Shared {
+    #[inline]
+    fn quiet(&self) -> bool {
+        self.args.quiet || crate::is_tui_stderr_suppressed()
+    }
+}
+
 const MAX_CONNS: usize = 64;
 
 struct ConnGuard(Arc<Shared>);
@@ -1544,7 +1551,7 @@ fn end(b: &mut Backend, sh: &Shared, mut s: Stream, res: Result<(), GenError>) {
         Ok(()) => {
             let (timings, usage) = s.finish(b, sh);
             let (job, generated, msg, finish) = (&s.job, &s.generated, &s.msg, s.finish);
-            if !sh.args.quiet {
+            if !sh.quiet() {
                 eprintln!(
                     "serve: {} prompt {} (reused {} via {}), generated {}, {finish}; prefill {} tok/s, decode {} tok/s; effort {} (from the {})",
                     job.id,
@@ -1579,12 +1586,12 @@ fn end(b: &mut Backend, sh: &Shared, mut s: Stream, res: Result<(), GenError>) {
             let _ = job.tx.send(Ev::Done { finish, usage, timings });
         }
         Err(GenError::Cancelled) => {
-            if !sh.args.quiet {
+            if !sh.quiet() {
                 eprintln!("serve: {} cancelled (client gone)", s.job.id);
             }
         }
         Err(GenError::Engine(e)) => {
-            if !sh.args.quiet {
+            if !sh.quiet() {
                 eprintln!("serve: {} failed: {e}", s.job.id);
             }
             let _ = s.job.tx.send(Ev::Error(ApiError::new(500, "server_error", e.clone())));
@@ -1647,7 +1654,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
         Ok(r) => r,
         Err(e) => return drop(ready.send(Err(fail(e)))),
     };
-    if !sh.args.quiet {
+    if !sh.quiet() {
         match (&pack, &pack_rejected) {
             (Some(p), _) => eprintln!("serve: using the pack {}", p.path.display()),
             (None, Some(why)) => eprintln!("serve: NOT using the pack found beside the model, starting without it: {why}"),
@@ -1660,7 +1667,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
         Err(e) => return drop(ready.send(Err(fail(e)))),
     };
     if let Some(r) = &edit_rec {
-        if !sh.args.quiet {
+        if !sh.quiet() {
             eprintln!("serve: --edit {}", crate::gpu::edit::describe(r));
         }
     }
@@ -1706,7 +1713,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
     if spec_rejected.is_none() {
         spec_rejected = b.spec_rejected.clone();
     }
-    if !sh.args.quiet {
+    if !sh.quiet() {
         if let Some((path, _, _)) = &mtp_owned {
             if let Some(ref m) = b.mtp {
                 eprintln!(
@@ -1738,7 +1745,9 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
             Ok(r) => {
                 b.forced = r.to_map(None);
                 b.slots[0].sess.as_mut().expect("slot 0 is allocated at load").forced = b.forced.clone();
-                eprintln!("serve: forcing the experts of {} at {} positions in every request (--force-routes)", f.display(), r.by_pos.len());
+                if !sh.quiet() {
+                    eprintln!("serve: forcing the experts of {} at {} positions in every request (--force-routes)", f.display(), r.by_pos.len());
+                }
             }
             Err(e) => return drop(ready.send(Err(fail(e)))),
         }
@@ -1779,7 +1788,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
                         b.release();
                         sh.status.lock().unwrap().released += 1;
                         update_status(&sh, &b, &active);
-                        if !sh.args.quiet {
+                        if !sh.quiet() {
                             eprintln!("serve: idle {:.0} s: released the weights' GPU buffers", idle.as_secs_f64());
                         }
                         continue;
@@ -1810,7 +1819,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
         pending.retain(|j| {
             if j.cancel.load(Ordering::Relaxed) {
                 sh.queued.fetch_sub(1, Ordering::Relaxed);
-                if !sh.args.quiet {
+                if !sh.quiet() {
                     eprintln!("serve: {} cancelled while queued", j.id);
                 }
                 return false;
@@ -1820,14 +1829,16 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
         // Process character reloads once no stream is active, so no GPU buffers or cached non-base KV
         // states survive across weight re-synthesis.
         if active.is_empty() && !pending_reloads.is_empty() {
-            let res = crate::cartridge::Registry::load(
+            let quiet = sh.quiet();
+            let res = crate::cartridge::Registry::load_quiet(
                 &sh.model_id,
                 sh.args.cartridge.as_deref(),
                 sh.args.characters.as_deref(),
                 &cfg,
+                quiet,
             )
             .and_then(|new_reg| {
-                new_reg.warn_trunk_mismatches(sh.trunk.as_str());
+                new_reg.warn_trunk_mismatches_quiet(sh.trunk.as_str(), quiet);
                 let new_gpu_reg = match (&b.eng, new_reg.is_empty()) {
                     (Some((eng, _)), false) => Some(crate::gpu::cartridge::GpuRegistry::upload(&eng.gpu, &new_reg)?),
                     _ => None,
@@ -1845,7 +1856,7 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
                     }
                 }
                 update_status(&sh, &b, &active);
-                if !sh.args.quiet {
+                if !quiet {
                     eprintln!("serve: reloaded {count} character(s): {order:?}");
                 }
                 Ok(json!({
@@ -1869,7 +1880,9 @@ fn worker(sh: Arc<Shared>, rx: Receiver<WorkerMsg>, ready: Sender<Result<(), Str
             match Stream::admit(&mut b, &sh, job, i, clock) {
                 Ok(s) => active.push(s),
                 Err((job, e)) => {
-                    eprintln!("serve: {} failed: {e}", job.id);
+                    if !sh.quiet() {
+                        eprintln!("serve: {} failed: {e}", job.id);
+                    }
                     let _ = job.tx.send(Ev::Error(ApiError::new(500, "server_error", e)));
                     sh.status.lock().unwrap().requests += 1;
                 }
@@ -2315,7 +2328,7 @@ fn handle(sh: Arc<Shared>, jobs: Sender<WorkerMsg>, mut s: TcpStream) {
         _ => http::respond_json(&mut s, 404, &ApiError::new(404, "invalid_request_error", format!("no route {} {}", req.method, req.path)).body()),
     };
     if let Err(e) = r {
-        if !sh.args.quiet {
+        if !sh.quiet() {
             eprintln!("serve: writing to the client: {e}");
         }
     }
@@ -2331,7 +2344,7 @@ pub fn start_ephemeral(mut a: Args) -> Result<std::net::SocketAddr, String> {
     }
     a.quiet = true;
     let trunk = Trunk::resolve(&a.trunk, &a.ckpt)?;
-    super::warn_if_base_trunk(trunk);
+    super::warn_if_base_trunk_quiet(trunk, a.quiet);
     let tok = Tokenizer::load(&a.ckpt.join("tokenizer.json"))?;
     let tpl = match trunk {
         Trunk::Instruct => Some(super::load_instruct_template(&a.ckpt)?),
@@ -2339,8 +2352,8 @@ pub fn start_ephemeral(mut a: Args) -> Result<std::net::SocketAddr, String> {
     };
     let cfg = TextConfig::load(&a.ckpt.join("config.json"))?;
     let model_id = a.resolved_model_id(trunk);
-    let reg = crate::cartridge::Registry::load(&model_id, a.cartridge.as_deref(), a.characters.as_deref(), &cfg)?;
-    reg.warn_trunk_mismatches(trunk.as_str());
+    let reg = crate::cartridge::Registry::load_quiet(&model_id, a.cartridge.as_deref(), a.characters.as_deref(), &cfg, a.quiet)?;
+    reg.warn_trunk_mismatches_quiet(trunk.as_str(), a.quiet);
     if let Some(ref t) = tpl {
         let probe = [J::Obj(vec![("role".into(), J::Str("user".into())), ("content".into(), J::Str("x".into()))])];
         if let Err(e) = t.render(&probe, None, a.default_effort.resolve(None).0) {
@@ -2389,7 +2402,7 @@ pub fn start_ephemeral(mut a: Args) -> Result<std::net::SocketAddr, String> {
                         std::thread::spawn(move || handle(sh, jtx, s));
                     }
                     Err(e) => {
-                        if !sh.args.quiet {
+                        if !sh.quiet() {
                             eprintln!("serve: accept: {e}");
                         }
                     }
@@ -2413,9 +2426,12 @@ pub fn run(a: Args) -> Result<bool, String> {
     }
     if let Some(limit) = a.max_lifetime {
         let pf = a.pidfile.clone();
+        let quiet = a.quiet;
         std::thread::spawn(move || {
             std::thread::sleep(limit);
-            eprintln!("serve: --max-lifetime {:.0} s reached: exiting", limit.as_secs_f64());
+            if !quiet && !crate::is_tui_stderr_suppressed() {
+                eprintln!("serve: --max-lifetime {:.0} s reached: exiting", limit.as_secs_f64());
+            }
             if let Some(p) = &pf {
                 let _ = std::fs::remove_file(p);
             }
@@ -2424,7 +2440,7 @@ pub fn run(a: Args) -> Result<bool, String> {
     }
     let t_text = Instant::now();
     let trunk = Trunk::resolve(&a.trunk, &a.ckpt)?;
-    super::warn_if_base_trunk(trunk);
+    super::warn_if_base_trunk_quiet(trunk, a.quiet);
     let tok = Tokenizer::load(&a.ckpt.join("tokenizer.json"))?;
     let tpl = match trunk {
         Trunk::Instruct => Some(super::load_instruct_template(&a.ckpt)?),
@@ -2432,9 +2448,9 @@ pub fn run(a: Args) -> Result<bool, String> {
     };
     let cfg = TextConfig::load(&a.ckpt.join("config.json"))?;
     let model_id = a.resolved_model_id(trunk);
-    let reg = crate::cartridge::Registry::load(&model_id, a.cartridge.as_deref(), a.characters.as_deref(), &cfg)?;
-    reg.warn_trunk_mismatches(trunk.as_str());
-    if !reg.is_empty() {
+    let reg = crate::cartridge::Registry::load_quiet(&model_id, a.cartridge.as_deref(), a.characters.as_deref(), &cfg, a.quiet)?;
+    reg.warn_trunk_mismatches_quiet(trunk.as_str(), a.quiet);
+    if !reg.is_empty() && !a.quiet && !crate::is_tui_stderr_suppressed() {
         eprintln!("serve: loaded {} character(s): {:?}", reg.order.len(), reg.order);
     }
     // E1: the template judges the default effort (no second list of levels here): one probe prompt.
@@ -2469,7 +2485,9 @@ pub fn run(a: Args) -> Result<bool, String> {
         started: now_s(),
         args: a,
     });
-    eprintln!("serve: listening on 127.0.0.1:{} (trunk {}; loading {})", sh.args.port, trunk.as_str(), sh.args.model.display());
+    if !sh.quiet() {
+        eprintln!("serve: listening on 127.0.0.1:{} (trunk {}; loading {})", sh.args.port, trunk.as_str(), sh.args.model.display());
+    }
     let (jtx, jrx) = mpsc::channel::<WorkerMsg>();
     let (rtx, rrx) = mpsc::channel();
     let sh2 = sh.clone();
@@ -2489,35 +2507,41 @@ pub fn run(a: Args) -> Result<bool, String> {
                         let (sh, jtx) = (sh.clone(), jtx.clone());
                         std::thread::spawn(move || handle(sh, jtx, s));
                     }
-                    Err(e) => eprintln!("serve: accept: {e}"),
+                    Err(e) => {
+                        if !sh.quiet() {
+                            eprintln!("serve: accept: {e}");
+                        }
+                    }
                 }
             }
         })
     };
     match rrx.recv() {
         Ok(Ok(())) => {
-            let s = sh.status.lock().unwrap();
-            eprintln!(
-                "serve: ready in {:.2} s after the tokenizer and template, which took {:.2} s before it (MSL compile {:.3} s; session {:.0} MB for {} positions, {} KV; prefill arena {:.0} MB for chunks of {}; reuse {})",
-                t_load.elapsed().as_secs_f64(),
-                text_load_s,
-                s.msl_compile_s,
-                s.kv_bytes as f64 / 1e6,
-                sh.args.max_ctx,
-                sh.args.kv.name(),
-                s.arena_bytes as f64 / 1e6,
-                sh.args.chunk.min(sh.args.max_ctx),
-                match (sh.args.reuse, sh.args.exact_resume) {
-                    (false, _) => "off",
-                    (true, false) => "on",
-                    (true, true) => "on, exact (checkpoint only)",
-                }
-            );
+            if !sh.quiet() {
+                let s = sh.status.lock().unwrap();
+                eprintln!(
+                    "serve: ready in {:.2} s after the tokenizer and template, which took {:.2} s before it (MSL compile {:.3} s; session {:.0} MB for {} positions, {} KV; prefill arena {:.0} MB for chunks of {}; reuse {})",
+                    t_load.elapsed().as_secs_f64(),
+                    text_load_s,
+                    s.msl_compile_s,
+                    s.kv_bytes as f64 / 1e6,
+                    sh.args.max_ctx,
+                    sh.args.kv.name(),
+                    s.arena_bytes as f64 / 1e6,
+                    sh.args.chunk.min(sh.args.max_ctx),
+                    match (sh.args.reuse, sh.args.exact_resume) {
+                        (false, _) => "off",
+                        (true, false) => "on",
+                        (true, true) => "on, exact (checkpoint only)",
+                    }
+                );
+            }
         }
         Ok(Err(e)) => return Err(e),
         Err(_) => return Err("the worker stopped while loading".into()),
     }
-    if sh.args.slots > 1 {
+    if sh.args.slots > 1 && !sh.quiet() {
         eprintln!(
             "serve: {} slots (sessions allocated on first use), at most {} requests at once; beside decoders, chunks of at most {} and a prefill share of {}; {}",
             sh.args.slots, sh.args.batch, sh.args.mix_chunk, sh.args.prefill_share,
